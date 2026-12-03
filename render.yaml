@@ -11,6 +11,10 @@ services:
         sync: false
       - key: DATABASE_URL_UNPOOLED
         sync: false
+      - key: AUDIT_DATABASE_URL
+        sync: false
+      - key: AUDIT_DATABASE_URL_UNPOOLED
+        sync: false
       - key: BOT_TOKEN
         sync: false
       - key: WEBAPP_URL

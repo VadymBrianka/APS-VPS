@@ -1,18 +1,23 @@
 import os
 import io
+import csv
 import html
+import hmac
+import json
+import hashlib
 import asyncio
 import logging
-from datetime import date, timedelta
+from urllib.parse import parse_qsl
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 from enum import IntEnum
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
-from fastapi import FastAPI, Query, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 import uvicorn
 
 from aiogram import Bot, Dispatcher, types, F
@@ -28,8 +33,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
-DATABASE_URL = os.getenv("DATABASE_URL")
-DATABASE_URL_UNPOOLED = os.getenv("DATABASE_URL_UNPOOLED")
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip().strip('"').strip("'")
+DATABASE_URL_UNPOOLED = (os.getenv("DATABASE_URL_UNPOOLED") or "").strip().strip('"').strip("'")
+AUDIT_DATABASE_URL = (os.getenv("AUDIT_DATABASE_URL") or os.getenv("AUDIT_DATABASE_URL_UNPOOLED") or "").strip().strip('"').strip("'")
 DB_HOST = os.getenv("DB_HOST", "postgres_db")
 DB_PORT = int(os.getenv("DB_PORT", 5432))
 DB_NAME = os.getenv("DB_NAME", "cloudfarms_db")
@@ -70,6 +76,236 @@ def get_db(use_unpooled: bool = False):
         user=DB_USER, password=DB_PASSWORD,
         cursor_factory=RealDictCursor
     )
+
+
+def get_audit_db():
+    if not AUDIT_DATABASE_URL:
+        return None
+    return psycopg2.connect(AUDIT_DATABASE_URL, cursor_factory=RealDictCursor)
+
+
+def _farm_label_by_db_id(db_farm_id) -> str:
+    if db_farm_id is None:
+        return "Без ферми"
+    for f_num, f_info in FARMS.items():
+        if f_info["db_id"] == db_farm_id:
+            return f"Ферма №{f_num}"
+    return f"Ферма ID:{db_farm_id}"
+
+
+def _resolve_farm_db_id(farm_filter: int | str | None) -> int | None:
+    if farm_filter is None or str(farm_filter) in ("", "0", "all"):
+        return None
+    val = int(farm_filter)
+    if val in FARMS:
+        return FARMS[val]["db_id"]
+    return val
+
+
+def get_audit_tables() -> list[str]:
+    conn = get_audit_db()
+    if not conn:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT DISTINCT table_name FROM audit_events ORDER BY table_name ASC;")
+            return [r["table_name"] for r in cur.fetchall()]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def _build_audit_where(action: str = "ALL", farm_id=None, table_name: str = None, period: str = "7d", search: str = None):
+    clauses = []
+    params = []
+
+    act = (action or "ALL").upper()
+    if act in ("UPD", "UPDATED"):
+        clauses.append("audit_action = %s")
+        params.append("UPDATED")
+    elif act in ("DEL", "DELETED"):
+        clauses.append("audit_action = %s")
+        params.append("DELETED")
+
+    db_farm_id = _resolve_farm_db_id(farm_id)
+    if db_farm_id is not None:
+        clauses.append("farm_id = %s")
+        params.append(db_farm_id)
+
+    if table_name and table_name not in ("all", "0"):
+        clauses.append("table_name = %s")
+        params.append(table_name)
+
+    now = datetime.now(timezone.utc)
+    if period == "1d":
+        clauses.append("audit_changed_at >= %s")
+        params.append(now - timedelta(days=1))
+    elif period == "7d":
+        clauses.append("audit_changed_at >= %s")
+        params.append(now - timedelta(days=7))
+    elif period == "30d":
+        clauses.append("audit_changed_at >= %s")
+        params.append(now - timedelta(days=30))
+
+    if search and search.strip():
+        like = f"%{search.strip()}%"
+        clauses.append("(COALESCE(audit_changed_by, '') ILIKE %s OR record_pk::text ILIKE %s OR table_name ILIKE %s)")
+        params.extend([like, like, like])
+
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    return where_sql, params
+
+
+def query_audit_events(
+    action: str = "ALL",
+    farm_id=None,
+    table_name: str = None,
+    period: str = "7d",
+    sort: str = "newest",
+    search: str = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> tuple[list[dict], int, dict]:
+    conn = get_audit_db()
+    if not conn:
+        return [], 0, {"total": 0, "updated": 0, "deleted": 0}
+
+    sort_map = {
+        "newest": "audit_changed_at DESC, id DESC",
+        "new": "audit_changed_at DESC, id DESC",
+        "oldest": "audit_changed_at ASC, id ASC",
+        "old": "audit_changed_at ASC, id ASC",
+        "table": "table_name ASC, audit_changed_at DESC",
+        "tbl": "table_name ASC, audit_changed_at DESC",
+        "action": "audit_action ASC, audit_changed_at DESC",
+        "act": "audit_action ASC, audit_changed_at DESC",
+    }
+    order_sql = sort_map.get(sort, "audit_changed_at DESC, id DESC")
+    where_sql, params = _build_audit_where(action=action, farm_id=farm_id, table_name=table_name, period=period, search=search)
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total,
+                    COUNT(*) FILTER (WHERE audit_action = 'UPDATED') AS updated_cnt,
+                    COUNT(*) FILTER (WHERE audit_action = 'DELETED') AS deleted_cnt
+                FROM audit_events
+                {where_sql};
+                """,
+                params,
+            )
+            stats_row = cur.fetchone() or {}
+            total = int(stats_row.get("total") or 0)
+            summary = {
+                "total": total,
+                "updated": int(stats_row.get("updated_cnt") or 0),
+                "deleted": int(stats_row.get("deleted_cnt") or 0),
+            }
+
+            cur.execute(
+                f"""
+                SELECT id, table_name, record_audit_id, record_pk, farm_id,
+                       audit_action, audit_changed_at, audit_changed_by,
+                       audit_changed_by_id, audit_changed_fields, record_snapshot,
+                       audit_recorded_at
+                FROM audit_events
+                {where_sql}
+                ORDER BY {order_sql}
+                LIMIT %s OFFSET %s;
+                """,
+                params + [limit, offset],
+            )
+            rows = []
+            for r in cur.fetchall():
+                item = dict(r)
+                item["farm_label"] = _farm_label_by_db_id(item.get("farm_id"))
+                for dt_key in ("audit_changed_at", "audit_recorded_at"):
+                    if isinstance(item.get(dt_key), datetime):
+                        item[dt_key] = item[dt_key].isoformat()
+                rows.append(item)
+            return rows, total, summary
+    finally:
+        conn.close()
+
+
+def export_audit_csv(
+    action: str = "ALL",
+    farm_id=None,
+    table_name: str = None,
+    period: str = "7d",
+    sort: str = "newest",
+    search: str = None,
+    limit: int = 2000,
+) -> io.BytesIO:
+    rows, _, _ = query_audit_events(
+        action=action, farm_id=farm_id, table_name=table_name,
+        period=period, sort=sort, search=search, limit=limit, offset=0,
+    )
+    text_buf = io.StringIO()
+    writer = csv.writer(text_buf)
+    writer.writerow([
+        "event_id", "table_name", "action", "farm", "record_pk",
+        "changed_by", "changed_at", "changed_fields", "record_snapshot",
+    ])
+    for r in rows:
+        writer.writerow([
+            r.get("id"),
+            r.get("table_name"),
+            r.get("audit_action"),
+            r.get("farm_label"),
+            json.dumps(r.get("record_pk") or {}, ensure_ascii=False),
+            r.get("audit_changed_by") or "",
+            r.get("audit_changed_at") or "",
+            json.dumps(r.get("audit_changed_fields") or {}, ensure_ascii=False),
+            json.dumps(r.get("record_snapshot") or {}, ensure_ascii=False),
+        ])
+    byte_buf = io.BytesIO(text_buf.getvalue().encode("utf-8-sig"))
+    byte_buf.seek(0)
+    return byte_buf
+
+
+def verify_telegram_init_data(init_data: str) -> dict | None:
+    """Перевіряє підпис Telegram WebApp initData через BOT_TOKEN."""
+    if not init_data or not BOT_TOKEN:
+        return None
+    try:
+        parsed = dict(parse_qsl(init_data, keep_blank_values=True))
+        received_hash = parsed.pop("hash", None)
+        if not received_hash:
+            return None
+        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+        secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
+        calculated_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calculated_hash, received_hash):
+            return None
+        user_raw = parsed.get("user")
+        return json.loads(user_raw) if user_raw else None
+    except Exception:
+        return None
+
+
+def is_telegram_user_admin(telegram_id: int) -> bool:
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT role FROM bot_user WHERE telegram_id = %s;", (telegram_id,))
+            row = cur.fetchone()
+            return bool(row and row.get("role") == "admin")
+    finally:
+        conn.close()
+
+
+def require_admin_from_request(request: Request) -> dict:
+    init_data = request.headers.get("X-Telegram-Init-Data") or request.query_params.get("init_data") or ""
+    tg_user = verify_telegram_init_data(init_data)
+    if not tg_user or not tg_user.get("id"):
+        raise HTTPException(status_code=401, detail="Необхідна авторизація через Telegram Mini App")
+    if not is_telegram_user_admin(int(tg_user["id"])):
+        raise HTTPException(status_code=403, detail="Доступ лише для адміністраторів")
+    return tg_user
 
 def ensure_bot_user_table():
     conn = get_db(use_unpooled=True)
@@ -1089,6 +1325,82 @@ def api_report(
     )
     return data
 
+
+@app.get("/api/me")
+def api_me(request: Request):
+    init_data = request.headers.get("X-Telegram-Init-Data") or request.query_params.get("init_data") or ""
+    tg_user = verify_telegram_init_data(init_data)
+    if not tg_user or not tg_user.get("id"):
+        return {"authenticated": False, "is_admin": False}
+    return {
+        "authenticated": True,
+        "is_admin": is_telegram_user_admin(int(tg_user["id"])),
+        "user": {
+            "id": tg_user.get("id"),
+            "first_name": tg_user.get("first_name"),
+            "username": tg_user.get("username"),
+        },
+    }
+
+
+@app.get("/api/audit/tables")
+def api_audit_tables(request: Request):
+    require_admin_from_request(request)
+    return {"tables": get_audit_tables()}
+
+
+@app.get("/api/audit/events")
+def api_audit_events(
+    request: Request,
+    action: str = Query("ALL"),
+    farm_id: str = Query("0"),
+    table_name: str = Query("all"),
+    period: str = Query("7d"),
+    sort: str = Query("newest"),
+    search: str = Query(""),
+    limit: int = Query(25, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+):
+    require_admin_from_request(request)
+    items, total, summary = query_audit_events(
+        action=action,
+        farm_id=farm_id,
+        table_name=table_name,
+        period=period,
+        sort=sort,
+        search=search,
+        limit=limit,
+        offset=offset,
+    )
+    return {"items": items, "total": total, "summary": summary}
+
+
+@app.get("/api/audit/export")
+def api_audit_export(
+    request: Request,
+    action: str = Query("ALL"),
+    farm_id: str = Query("0"),
+    table_name: str = Query("all"),
+    period: str = Query("7d"),
+    sort: str = Query("newest"),
+    search: str = Query(""),
+):
+    require_admin_from_request(request)
+    csv_buf = export_audit_csv(
+        action=action,
+        farm_id=farm_id,
+        table_name=table_name,
+        period=period,
+        sort=sort,
+        search=search,
+    )
+    filename = f"audit_report_{action.lower()}_{period}.csv"
+    return StreamingResponse(
+        csv_buf,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
 # --- Telegram Bot & FSM ---
 bot = Bot(token=BOT_TOKEN)
 storage = MemoryStorage()
@@ -1144,6 +1456,7 @@ def build_dept_keyboard(farm_num: int, locations: list):
 
 def build_admin_main_keyboard(new_feedbacks: int = 0):
     builder = InlineKeyboardBuilder()
+    builder.button(text="🛡️ Аудит змін (CloudFarms)", callback_data="aa:ALL:0:7d:new:0:0")
     builder.button(text="👥 Список користувачів", callback_data="admin_users_0")
     
     fb_label = f"📥 Скарги та пропозиції ({new_feedbacks} нових)" if new_feedbacks > 0 else "📥 Скарги та пропозиції"
@@ -1664,6 +1977,157 @@ async def cb_admin_home(callback: types.CallbackQuery, state: FSMContext):
             if "message is not modified" not in str(e).lower():
                 await callback.message.answer(text, reply_markup=markup, parse_mode="HTML")
     await callback.answer()
+
+# --- Адмін-панель: Аудит змін CloudFarms (видалені та оновлені записи) ---
+def _parse_audit_cb(data: str) -> tuple[str, int, str, str, int, int]:
+    parts = data.split(":")
+    action = parts[1] if len(parts) > 1 else "ALL"
+    farm = int(parts[2]) if len(parts) > 2 else 0
+    period = parts[3] if len(parts) > 3 else "7d"
+    sort = parts[4] if len(parts) > 4 else "new"
+    table_idx = int(parts[5]) if len(parts) > 5 else 0
+    page = int(parts[6]) if len(parts) > 6 else 0
+    return action, farm, period, sort, table_idx, page
+
+
+def _build_audit_keyboard(action: str, farm: int, period: str, sort: str, table_idx: int, page: int, total: int, tables: list[str], page_size: int = 5):
+    builder = InlineKeyboardBuilder()
+
+    # 1. Фільтр дії
+    for code, label in [("ALL", "Всі"), ("UPD", "✏️ Оновлені"), ("DEL", "🗑️ Видалені")]:
+        mark = "✅ " if action == code else ""
+        builder.button(text=f"{mark}{label}", callback_data=f"aa:{code}:{farm}:{period}:{sort}:{table_idx}:0")
+
+    # 2. Фільтр ферми
+    for f_code, f_lbl in [(0, "Всі ферми"), (1, "Ф1"), (7, "Ф7"), (14, "Ф14")]:
+        mark = "✅ " if farm == f_code else ""
+        builder.button(text=f"{mark}{f_lbl}", callback_data=f"aa:{action}:{f_code}:{period}:{sort}:{table_idx}:0")
+
+    # 3. Період
+    for p_code, p_lbl in [("1d", "24г"), ("7d", "7д"), ("30d", "30д"), ("all", "Весь час")]:
+        mark = "✅ " if period == p_code else ""
+        builder.button(text=f"{mark}{p_lbl}", callback_data=f"aa:{action}:{farm}:{p_code}:{sort}:{table_idx}:0")
+
+    # 4. Сортування
+    for s_code, s_lbl in [("new", "⬇️ Нові"), ("old", "⬆️ Старі"), ("tbl", "📑 Таблиця"), ("act", "🏷️ Дія")]:
+        mark = "✅ " if sort == s_code else ""
+        builder.button(text=f"{mark}{s_lbl}", callback_data=f"aa:{action}:{farm}:{period}:{s_code}:{table_idx}:0")
+
+    # 5. Таблиця (перемикання по колу або скидання) та Експорт CSV
+    current_tbl = tables[table_idx - 1] if (0 < table_idx <= len(tables)) else "Усі таблиці"
+    next_tbl_idx = (table_idx + 1) % (len(tables) + 1) if tables else 0
+    builder.button(text=f"🗂️ {current_tbl}", callback_data=f"aa:{action}:{farm}:{period}:{sort}:{next_tbl_idx}:0")
+    builder.button(text="📥 Експорт CSV", callback_data=f"aa_csv:{action}:{farm}:{period}:{sort}:{table_idx}")
+
+    # 6. Пагінація
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    nav = []
+    if page > 0:
+        nav.append(types.InlineKeyboardButton(text="⬅️ Назад", callback_data=f"aa:{action}:{farm}:{period}:{sort}:{table_idx}:{page - 1}"))
+    nav.append(types.InlineKeyboardButton(text=f"📄 {page + 1}/{total_pages}", callback_data=f"aa:{action}:{farm}:{period}:{sort}:{table_idx}:{page}"))
+    if (page + 1) * page_size < total:
+        nav.append(types.InlineKeyboardButton(text="Далі ➡️", callback_data=f"aa:{action}:{farm}:{period}:{sort}:{table_idx}:{page + 1}"))
+
+    builder.adjust(3, 4, 4, 4, 2)
+    builder.row(*nav)
+    builder.row(types.InlineKeyboardButton(text="⬅️ До адмін-панелі", callback_data="admin_home"))
+    return builder.as_markup()
+
+
+def _format_audit_message(items: list[dict], total: int, summary: dict, action: str, farm: int, period: str, sort: str, table_name: str | None, page: int, page_size: int = 5) -> str:
+    if not AUDIT_DATABASE_URL:
+        return "⚠️ <b>БД аудиту не підключена.</b>\nДодайте змінну <code>AUDIT_DATABASE_URL</code> у налаштування середовища."
+
+    act_map = {"ALL": "Усі (оновлені + видалені)", "UPD": "Лише оновлені", "DEL": "Лише видалені"}
+    farm_map = {0: "Усі ферми", 1: "Ферма №1", 7: "Ферма №7", 14: "Ферма №14"}
+    header = (
+        "🛡️ <b>Аудит змін CloudFarms</b>\n"
+        f"• <b>Фільтр:</b> {act_map.get(action, action)} | {farm_map.get(farm, farm)} | <code>{table_name or 'Усі таблиці'}</code>\n"
+        f"• <b>Знайдено:</b> <code>{summary.get('total', 0)}</code> "
+        f"(✏️ <code>{summary.get('updated', 0)}</code> | 🗑️ <code>{summary.get('deleted', 0)}</code>)\n\n"
+    )
+    if not items:
+        return header + "За обраними фільтрами записів не знайдено."
+
+    blocks = []
+    for idx, item in enumerate(items, start=page * page_size + 1):
+        badge = "🗑️ <b>ВИДАЛЕНО</b>" if item["audit_action"] == "DELETED" else "✏️ <b>ОНОВЛЕНО</b>"
+        pk_str = ", ".join(f"{k}={v}" for k, v in (item.get("record_pk") or {}).items())
+        actor = html.escape(str(item.get("audit_changed_by") or "Невідомо"))
+        dt_str = str(item.get("audit_changed_at") or "")[:19].replace("T", " ")
+        lines = [
+            f"<b>{idx}.</b> {badge} | <code>{html.escape(item['table_name'])}</code> ({html.escape(pk_str)})",
+            f"   🏢 {html.escape(item.get('farm_label', ''))} | 👤 {actor} | 🕒 <code>{dt_str}</code>",
+        ]
+        if item["audit_action"] == "UPDATED" and item.get("audit_changed_fields"):
+            diffs = []
+            for col, ch in list(item["audit_changed_fields"].items())[:5]:
+                old_v = html.escape(str(ch.get("old")))
+                new_v = html.escape(str(ch.get("new")))
+                diffs.append(f"<code>{html.escape(col)}</code>: {old_v} → {new_v}")
+            more = len(item["audit_changed_fields"]) - 5
+            if more > 0:
+                diffs.append(f"<i>(+ ще {more} полів)</i>")
+            lines.append("   🔄 " + "; ".join(diffs))
+        elif item["audit_action"] == "DELETED" and item.get("record_snapshot"):
+            snap = item["record_snapshot"]
+            preview_keys = [k for k in snap.keys() if k not in ("id", "farm_id") and snap[k] is not None][:4]
+            if preview_keys:
+                preview = ", ".join(f"{k}={html.escape(str(snap[k]))}" for k in preview_keys)
+                lines.append(f"   📄 {preview}")
+        blocks.append("\n".join(lines))
+
+    return header + "\n\n".join(blocks)
+
+
+@dp.callback_query(F.data.startswith("aa:"), AdminOnlyFilter())
+async def cb_admin_audit(callback: types.CallbackQuery):
+    action, farm, period, sort, table_idx, page = _parse_audit_cb(callback.data)
+    tables = await asyncio.to_thread(get_audit_tables)
+    selected_table = tables[table_idx - 1] if (0 < table_idx <= len(tables)) else None
+
+    items, total, summary = await asyncio.to_thread(
+        query_audit_events,
+        action=action,
+        farm_id=farm,
+        table_name=selected_table,
+        period=period,
+        sort=sort,
+        limit=5,
+        offset=page * 5,
+    )
+    text = _format_audit_message(items, total, summary, action, farm, period, sort, selected_table, page, page_size=5)
+    markup = _build_audit_keyboard(action, farm, period, sort, table_idx, page, total, tables, page_size=5)
+
+    try:
+        await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e).lower():
+            await callback.message.answer(text, reply_markup=markup, parse_mode="HTML")
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("aa_csv:"), AdminOnlyFilter())
+async def cb_admin_audit_csv(callback: types.CallbackQuery):
+    action, farm, period, sort, table_idx, _ = _parse_audit_cb(callback.data)
+    tables = await asyncio.to_thread(get_audit_tables)
+    selected_table = tables[table_idx - 1] if (0 < table_idx <= len(tables)) else None
+
+    csv_buf = await asyncio.to_thread(
+        export_audit_csv,
+        action=action,
+        farm_id=farm,
+        table_name=selected_table,
+        period=period,
+        sort=sort,
+    )
+    filename = f"audit_{action.lower()}_f{farm}_{period}.csv"
+    await callback.message.answer_document(
+        document=BufferedInputFile(csv_buf.getvalue(), filename=filename),
+        caption=f"📥 Звіт аудиту ({action}, ферма: {farm or 'всі'}, період: {period})",
+    )
+    await callback.answer("Файл сформовано!")
+
 
 # --- Адмін-панель: Перегляд скарг і зауважень ---
 @dp.callback_query(F.data.startswith("admin_fb_list_"), AdminOnlyFilter())
