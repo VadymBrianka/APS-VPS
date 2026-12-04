@@ -515,6 +515,34 @@
               </select>
             </div>
 
+            {useCustomRange && (
+              <div class="grid grid-cols-2 gap-2">
+                <div>
+                  <label class="block text-[10px] font-semibold text-slate-500 mb-1">Від дати</label>
+                  <input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} class="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-slate-50" />
+                </div>
+                <div>
+                  <label class="block text-[10px] font-semibold text-slate-500 mb-1">До дати</label>
+                  <input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} class="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-slate-50" />
+                </div>
+              </div>
+            )}
+
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+              <label class="inline-flex items-center gap-2 cursor-pointer text-slate-600">
+                <input
+                  type="checkbox"
+                  checked={includeCascades}
+                  onChange={(e) => setIncludeCascades(e.target.checked)}
+                  class="rounded border-slate-300 text-blue-600"
+                />
+                <span>🔗 Показувати нормальні каскади (sow, cycle, переміщення)</span>
+              </label>
+              <span class="text-[11px] text-slate-500 tabular-nums">
+                Автоматично відфільтровано каскадів: <strong>{s.suppressed_cascades ?? 0}</strong>
+              </span>
+            </div>
+
             <div class="relative">
               <input
                 type="text"
@@ -936,6 +964,13 @@
 
     function AntifraudPanel({ initData }) {
       const [days, setDays] = useState(7);
+      const [useCustomRange, setUseCustomRange] = useState(false);
+      const [dateFrom, setDateFrom] = useState(() => {
+        const d = new Date(Date.now() - 7 * 86400000);
+        return d.toISOString().slice(0, 10);
+      });
+      const [dateTo, setDateTo] = useState(() => new Date().toISOString().slice(0, 10));
+      const [includeCascades, setIncludeCascades] = useState(false);
       const [farmId, setFarmId] = useState("0");
       const [minRisk, setMinRisk] = useState(0);
       const [reviewStatus, setReviewStatus] = useState("all");
@@ -959,7 +994,10 @@
           min_risk: String(minRisk),
           actor: actorFilter,
           review_status: reviewStatus,
+          include_cascades: String(includeCascades),
         });
+        if (useCustomRange && dateFrom) params.set("date_from", dateFrom);
+        if (useCustomRange && dateTo) params.set("date_to", dateTo);
         fetchJson(`/api/admin/antifraud?${params.toString()}`, undefined, authHeaders)
           .then(d => setReport(d))
           .catch(err => setErrMsg(err.message || "Помилка завантаження антифрод-звіту"))
@@ -968,7 +1006,7 @@
 
       useEffect(() => {
         loadReport();
-      }, [days, farmId, minRisk, reviewStatus, actorFilter, initData]);
+      }, [days, useCustomRange, dateFrom, dateTo, includeCascades, farmId, minRisk, reviewStatus, actorFilter, initData]);
 
       const submitReview = async (eventId, status) => {
         setReviewingId(eventId);
@@ -993,7 +1031,14 @@
           const res = await fetch("/api/admin/antifraud/send-xlsx", {
             method: "POST",
             headers: { "Content-Type": "application/json", ...authHeaders },
-            body: JSON.stringify({ days, farm_id: farmId, min_risk: minRisk }),
+            body: JSON.stringify({
+              days,
+              farm_id: farmId,
+              min_risk: minRisk,
+              date_from: useCustomRange ? dateFrom : null,
+              date_to: useCustomRange ? dateTo : null,
+              include_cascades: includeCascades,
+            }),
           });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const data = await res.json();
@@ -1052,11 +1097,23 @@
             )}
 
             <div class="grid grid-cols-2 lg:grid-cols-4 gap-2">
-              <select value={days} onChange={(e) => setDays(Number(e.target.value))} class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50">
-                <option value={1}>🕒 24 години</option>
-                <option value={7}>📅 7 днів</option>
-                <option value={30}>🗓️ 30 днів</option>
-                <option value={90}>📆 90 днів</option>
+              <select
+                value={useCustomRange ? "custom" : String(days)}
+                onChange={(e) => {
+                  if (e.target.value === "custom") {
+                    setUseCustomRange(true);
+                  } else {
+                    setUseCustomRange(false);
+                    setDays(Number(e.target.value));
+                  }
+                }}
+                class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50"
+              >
+                <option value="1">🕒 24 години</option>
+                <option value="7">📅 7 днів</option>
+                <option value="30">🗓️ 30 днів</option>
+                <option value="90">📆 90 днів</option>
+                <option value="custom">📅 Свій діапазон (від-до)</option>
               </select>
 
               <select value={farmId} onChange={(e) => setFarmId(e.target.value)} class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50">
@@ -1076,6 +1133,34 @@
                 <option value="reviewed_ok">✅ Перевірено (ОК)</option>
                 <option value="confirmed_fraud">🚩 Порушення</option>
               </select>
+            </div>
+
+            {useCustomRange && (
+              <div class="grid grid-cols-2 gap-2">
+                <div>
+                  <label class="block text-[10px] font-semibold text-slate-500 mb-1">Від дати</label>
+                  <input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} class="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-slate-50" />
+                </div>
+                <div>
+                  <label class="block text-[10px] font-semibold text-slate-500 mb-1">До дати</label>
+                  <input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} class="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-slate-50" />
+                </div>
+              </div>
+            )}
+
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+              <label class="inline-flex items-center gap-2 cursor-pointer text-slate-600">
+                <input
+                  type="checkbox"
+                  checked={includeCascades}
+                  onChange={(e) => setIncludeCascades(e.target.checked)}
+                  class="rounded border-slate-300 text-blue-600"
+                />
+                <span>🔗 Показувати нормальні каскади (sow, cycle, переміщення)</span>
+              </label>
+              <span class="text-[11px] text-slate-500 tabular-nums">
+                Автоматично відфільтровано каскадів: <strong>{s.suppressed_cascades ?? 0}</strong>
+              </span>
             </div>
 
             <div class="relative">

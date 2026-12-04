@@ -403,12 +403,13 @@ def get_audit_analytics(days: int = 7) -> dict:
         conn.close()
 
 
-ANTIFRAUD_CRITICAL_TABLES = {"death", "farrowing", "sow", "litter", "weaning", "service"}
+ANTIFRAUD_ROOT_TABLES = {"death", "farrowing", "mating", "pregnancy_scan", "weaning", "fostering", "litter", "selling", "buying"}
+ANTIFRAUD_CASCADE_TABLES = {"sow", "cycle", "local_transfer", "local_transfer_individual", "local_transfer_group", "batch_location"}
 ANTIFRAUD_SENSITIVE_FIELDS = {
     "liveborn", "stillborn", "mummified", "count", "quantity", "weight",
     "death_type_id", "location_id", "farm_id", "status", "reason", "is_dead",
 }
-ANTIFRAUD_DATE_FIELDS = ("death_date", "farrowing_date", "weaning_date", "service_date", "create_date")
+ANTIFRAUD_DATE_FIELDS = ("death_date", "farrowing_date", "weaning_date", "mating_date", "pregnancy_scan_date", "create_date")
 
 
 def ensure_antifraud_table(audit_conn):
@@ -444,27 +445,82 @@ def _parse_business_date(snapshot: dict) -> Optional[datetime]:
     return None
 
 
+def _load_root_events_for_sows(sow_ids: set[int], since_dt: datetime, until_dt: datetime) -> dict[int, list[tuple[str, datetime]]]:
+    """Завантажує з основної БД першопричини (farrowing, mating, death, pregnancy_scan, weaning) для виявлення каскадів."""
+    if not sow_ids:
+        return {}
+    sow_list = list(sow_ids)
+    window_start = since_dt - timedelta(minutes=15)
+    window_end = until_dt + timedelta(minutes=15)
+    root_map: dict[int, list[tuple[str, datetime]]] = {}
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            for tbl in ("farrowing", "mating", "death", "pregnancy_scan", "weaning"):
+                try:
+                    cur.execute(
+                        f"""
+                        SELECT sow_id, COALESCE(update_date, create_date) AS evt_dt
+                        FROM {tbl}
+                        WHERE sow_id = ANY(%s)
+                          AND COALESCE(update_date, create_date) BETWEEN %s AND %s;
+                        """,
+                        (sow_list, window_start, window_end),
+                    )
+                    for row in cur.fetchall():
+                        sid = row.get("sow_id")
+                        dt = row.get("evt_dt")
+                        if sid is not None and dt is not None:
+                            if isinstance(dt, datetime) and dt.tzinfo is None:
+                                dt = dt.replace(tzinfo=timezone.utc)
+                            root_map.setdefault(int(sid), []).append((tbl, dt))
+                except Exception:
+                    conn.rollback()
+    finally:
+        conn.close()
+    return root_map
+
+
 def compute_antifraud_report(
     days: int = 7,
     farm_id=None,
     min_risk: int = 0,
     actor_filter: str = "",
     review_filter: str = "all",
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    include_cascades: bool = False,
 ) -> dict:
     conn = get_audit_db()
     if not conn:
         return {
-            "summary": {"total_events": 0, "flagged_count": 0, "critical_count": 0, "high_count": 0, "critical_deletes": 0, "retroactive_edits": 0, "night_ops": 0, "unreviewed_count": 0},
+            "summary": {"total_events": 0, "flagged_count": 0, "critical_count": 0, "high_count": 0, "critical_deletes": 0, "retroactive_edits": 0, "night_ops": 0, "unreviewed_count": 0, "suppressed_cascades": 0},
             "actor_risks": [],
             "flagged_events": [],
         }
 
-    since_dt = datetime.now(timezone.utc) - timedelta(days=days)
+    now_utc = datetime.now(timezone.utc)
+    if date_from:
+        try:
+            since_dt = datetime.fromisoformat(date_from.strip()).replace(tzinfo=timezone.utc)
+        except Exception:
+            since_dt = now_utc - timedelta(days=days)
+    else:
+        since_dt = now_utc - timedelta(days=days)
+
+    if date_to:
+        try:
+            until_dt = datetime.fromisoformat(date_to.strip()).replace(hour=23, minute=59, second=59, tzinfo=timezone.utc)
+        except Exception:
+            until_dt = now_utc
+    else:
+        until_dt = now_utc
+
     db_farm_id = _resolve_farm_db_id(farm_id)
     try:
         ensure_antifraud_table(conn)
-        clauses = ["e.audit_changed_at >= %s"]
-        params: list = [since_dt]
+        clauses = ["e.audit_changed_at >= %s", "e.audit_changed_at <= %s"]
+        params: list = [since_dt, until_dt]
         if db_farm_id is not None:
             clauses.append("e.farm_id = %s")
             params.append(db_farm_id)
@@ -485,21 +541,53 @@ def compute_antifraud_report(
                 LEFT JOIN antifraud_reviews r ON r.audit_event_id = e.id
                 {where_sql}
                 ORDER BY e.audit_changed_at DESC
-                LIMIT 2500;
+                LIMIT 3000;
                 """,
                 params,
             )
             rows = cur.fetchall()
 
-        # Підрахунок масових сплесків по акторах
+        # Збираємо sow_id та кореневі події з audit_events + основної БД для розпізнавання каскадів
+        sow_ids = set()
+        audit_root_by_sow: dict[int, list[tuple[str, str, datetime]]] = {}
+        audit_root_by_farm_actor: dict[tuple, list[tuple[str, str, datetime]]] = {}
         actor_counts = {}
+
+        def _parse_dt(val):
+            if isinstance(val, datetime):
+                return val if val.tzinfo else val.replace(tzinfo=timezone.utc)
+            if isinstance(val, str) and val:
+                dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+                return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            return None
+
         for r in rows:
+            tbl = r["table_name"]
             act = r.get("audit_changed_by") or "Невідомо"
             st = actor_counts.setdefault(act, {"updates": 0, "deletes": 0})
             if r["audit_action"] == "DELETED":
                 st["deletes"] += 1
             else:
                 st["updates"] += 1
+
+            snap = r.get("record_snapshot") or {}
+            sid = snap.get("sow_id") or (snap.get("id") if tbl == "sow" else None)
+            if sid is not None:
+                try:
+                    sow_ids.add(int(sid))
+                except Exception:
+                    pass
+
+            dt = _parse_dt(r.get("audit_changed_at"))
+            if tbl in ANTIFRAUD_ROOT_TABLES and dt:
+                if sid is not None:
+                    try:
+                        audit_root_by_sow.setdefault(int(sid), []).append((tbl, r["audit_action"], dt))
+                    except Exception:
+                        pass
+                audit_root_by_farm_actor.setdefault((r.get("farm_id"), act), []).append((tbl, r["audit_action"], dt))
+
+        db_root_by_sow = _load_root_events_for_sows(sow_ids, since_dt, until_dt)
 
         kyiv_tz = timezone(timedelta(hours=2))
         actor_stats = {}
@@ -514,61 +602,114 @@ def compute_antifraud_report(
             "retroactive_edits": 0,
             "night_ops": 0,
             "unreviewed_count": 0,
+            "suppressed_cascades": 0,
         }
 
         for r in rows:
-            score = 0
-            reasons = []
             tbl = r["table_name"]
             action = r["audit_action"]
             actor = r.get("audit_changed_by") or "Невідомо"
-            changed_at = r.get("audit_changed_at")
-            if isinstance(changed_at, str):
-                changed_at = datetime.fromisoformat(changed_at.replace("Z", "+00:00"))
-            elif changed_at and changed_at.tzinfo is None:
-                changed_at = changed_at.replace(tzinfo=timezone.utc)
-
+            changed_at = _parse_dt(r.get("audit_changed_at"))
             changed_fields = r.get("audit_changed_fields") or {}
             snapshot = r.get("record_snapshot") or {}
 
+            # Перевірка: чи є ця подія каскадним наслідком (sow, cycle, local_transfer*)?
+            cascade_source = None
+            is_cascade_from_delete = False
+            if tbl in ANTIFRAUD_CASCADE_TABLES and changed_at:
+                sid = snapshot.get("sow_id") or (snapshot.get("id") if tbl == "sow" else None)
+                if sid is not None:
+                    try:
+                        sid_int = int(sid)
+                        for r_tbl, r_act, r_dt in audit_root_by_sow.get(sid_int, []):
+                            if abs((changed_at - r_dt).total_seconds()) <= 300:
+                                cascade_source = f"{r_tbl} ({r_act})"
+                                if r_act == "DELETED":
+                                    is_cascade_from_delete = True
+                                break
+                        if not cascade_source:
+                            for r_tbl, r_dt in db_root_by_sow.get(sid_int, []):
+                                if abs((changed_at - r_dt).total_seconds()) <= 300:
+                                    cascade_source = f"{r_tbl} (подія в БД)"
+                                    break
+                    except Exception:
+                        pass
+                if not cascade_source:
+                    for r_tbl, r_act, r_dt in audit_root_by_farm_actor.get((r.get("farm_id"), actor), []):
+                        if abs((changed_at - r_dt).total_seconds()) <= 120:
+                            cascade_source = f"{r_tbl} ({r_act})"
+                            if r_act == "DELETED":
+                                is_cascade_from_delete = True
+                            break
+
+            # Нормальний каскад (від створення/оновлення опоросу, осіменіння, смерті, сканування) не є шахрайством
+            if cascade_source and not is_cascade_from_delete:
+                summary["suppressed_cascades"] += 1
+                if not include_cascades:
+                    continue
+
+            score = 0
+            reasons = []
             is_crit_delete = False
             is_retro = False
             is_sensitive = False
             is_night = False
 
+            if cascade_source:
+                if is_cascade_from_delete:
+                    score += 15
+                    reasons.append(f"🔗 Каскад від видалення {cascade_source}")
+                else:
+                    reasons.append(f"🔗 Нормальний каскад від {cascade_source}")
+
             # 1. Видалення
             if action == "DELETED":
-                if tbl in ANTIFRAUD_CRITICAL_TABLES:
-                    score += 50
+                if tbl in {"death", "farrowing", "mating", "pregnancy_scan"}:
+                    score += 55
+                    reasons.append(f"🚨 Видалення первинної події ({tbl})")
+                    is_crit_delete = True
+                elif tbl in ANTIFRAUD_ROOT_TABLES:
+                    score += 45
                     reasons.append(f"🗑️ Видалення критичної таблиці ({tbl})")
                     is_crit_delete = True
+                elif tbl in ANTIFRAUD_CASCADE_TABLES and not cascade_source:
+                    score += 35
+                    reasons.append(f"⚠️ Самостійне видалення каскадної таблиці ({tbl})")
                 else:
-                    score += 25
+                    score += 20
                     reasons.append(f"🗑️ Видалення запису ({tbl})")
 
             # 2. Зміна чутливих числових/статусних полів
-            if action == "UPDATED" and changed_fields:
+            if action == "UPDATED" and changed_fields and not (cascade_source and not is_cascade_from_delete):
                 sens_cols = [c for c in changed_fields.keys() if c in ANTIFRAUD_SENSITIVE_FIELDS]
                 if sens_cols:
-                    score += 30 if tbl in ANTIFRAUD_CRITICAL_TABLES else 20
-                    reasons.append(f"🔢 Змінено крит. поля: {', '.join(sens_cols[:3])}")
+                    if tbl in ANTIFRAUD_ROOT_TABLES:
+                        score += 35
+                        reasons.append(f"🔢 Змінено крит. поля ({tbl}): {', '.join(sens_cols[:3])}")
+                    elif tbl in ANTIFRAUD_CASCADE_TABLES and not cascade_source:
+                        score += 25
+                        reasons.append(f"⚠️ Ручна зміна {tbl} без першопричини: {', '.join(sens_cols[:3])}")
+                    else:
+                        score += 20
+                        reasons.append(f"🔢 Змінено поля: {', '.join(sens_cols[:3])}")
                     is_sensitive = True
 
-            # 3. Редагування/видалення заднім числом
-            biz_dt = _parse_business_date(snapshot)
-            if biz_dt and changed_at:
-                lag_days = (changed_at - biz_dt).total_seconds() / 86400.0
-                if lag_days > 7:
-                    score += 40
-                    reasons.append(f"⏳ Заднім числом (-{int(lag_days)} дн.)")
-                    is_retro = True
-                elif lag_days > 2:
-                    score += 25
-                    reasons.append(f"⏳ Запізніла правка (-{int(lag_days)} дн.)")
-                    is_retro = True
+            # 3. Редагування/видалення заднім числом (ігноруємо для нормальних каскадів)
+            if not (cascade_source and not is_cascade_from_delete):
+                biz_dt = _parse_business_date(snapshot)
+                if biz_dt and changed_at:
+                    lag_days = (changed_at - biz_dt).total_seconds() / 86400.0
+                    if lag_days > 7:
+                        score += 40
+                        reasons.append(f"⏳ Заднім числом (-{int(lag_days)} дн.)")
+                        is_retro = True
+                    elif lag_days > 2:
+                        score += 25
+                        reasons.append(f"⏳ Запізніла правка (-{int(lag_days)} дн.)")
+                        is_retro = True
 
             # 4. Нічна активність (22:00 - 06:00 за Києвом)
-            if changed_at:
+            if changed_at and not (cascade_source and not is_cascade_from_delete):
                 local_hour = changed_at.astimezone(kyiv_tz).hour
                 if local_hour >= 22 or local_hour < 6:
                     score += 20
@@ -577,52 +718,53 @@ def compute_antifraud_report(
 
             # 5. Масовий сплеск активності
             ac = actor_counts.get(actor, {})
-            if ac.get("deletes", 0) >= 10 or ac.get("updates", 0) >= 25:
+            if not cascade_source and (ac.get("deletes", 0) >= 10 or ac.get("updates", 0) >= 25):
                 score += 20
                 reasons.append("⚡ Масова активність")
 
             score = min(score, 100)
-            if score == 0:
+            if score == 0 and not include_cascades:
                 continue
 
             risk_level = "critical" if score >= 70 else ("high" if score >= 40 else "medium")
             rev_status = r.get("review_status") or "pending"
 
-            summary["flagged_count"] += 1
-            if score >= 70:
-                summary["critical_count"] += 1
-            elif score >= 40:
-                summary["high_count"] += 1
-            if is_crit_delete:
-                summary["critical_deletes"] += 1
-            if is_retro:
-                summary["retroactive_edits"] += 1
-            if is_night:
-                summary["night_ops"] += 1
-            if rev_status == "pending":
-                summary["unreviewed_count"] += 1
+            if score > 0:
+                summary["flagged_count"] += 1
+                if score >= 70:
+                    summary["critical_count"] += 1
+                elif score >= 40:
+                    summary["high_count"] += 1
+                if is_crit_delete:
+                    summary["critical_deletes"] += 1
+                if is_retro:
+                    summary["retroactive_edits"] += 1
+                if is_night:
+                    summary["night_ops"] += 1
+                if rev_status == "pending":
+                    summary["unreviewed_count"] += 1
 
-            ast = actor_stats.setdefault(actor, {
-                "actor": actor,
-                "max_risk": 0,
-                "total_risk": 0,
-                "flagged_count": 0,
-                "deletes_count": 0,
-                "retroactive_count": 0,
-                "sensitive_count": 0,
-                "night_count": 0,
-            })
-            ast["max_risk"] = max(ast["max_risk"], score)
-            ast["total_risk"] += score
-            ast["flagged_count"] += 1
-            if action == "DELETED":
-                ast["deletes_count"] += 1
-            if is_retro:
-                ast["retroactive_count"] += 1
-            if is_sensitive:
-                ast["sensitive_count"] += 1
-            if is_night:
-                ast["night_count"] += 1
+                ast = actor_stats.setdefault(actor, {
+                    "actor": actor,
+                    "max_risk": 0,
+                    "total_risk": 0,
+                    "flagged_count": 0,
+                    "deletes_count": 0,
+                    "retroactive_count": 0,
+                    "sensitive_count": 0,
+                    "night_count": 0,
+                })
+                ast["max_risk"] = max(ast["max_risk"], score)
+                ast["total_risk"] += score
+                ast["flagged_count"] += 1
+                if action == "DELETED":
+                    ast["deletes_count"] += 1
+                if is_retro:
+                    ast["retroactive_count"] += 1
+                if is_sensitive:
+                    ast["sensitive_count"] += 1
+                if is_night:
+                    ast["night_count"] += 1
 
             if score < min_risk:
                 continue
@@ -644,6 +786,7 @@ def compute_antifraud_report(
                 "risk_score": score,
                 "risk_level": risk_level,
                 "reasons": reasons,
+                "cascade_source": cascade_source,
                 "review_status": rev_status,
                 "review_comment": r.get("review_comment") or "",
                 "reviewed_by_name": r.get("reviewed_by_name") or "",
@@ -690,11 +833,21 @@ def save_antifraud_review(event_id: int, status: str, comment: str, admin_id: in
         conn.close()
 
 
-def export_antifraud_xlsx(days: int = 7, farm_id=None, min_risk: int = 0) -> io.BytesIO:
+def export_antifraud_xlsx(
+    days: int = 7,
+    farm_id=None,
+    min_risk: int = 0,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    include_cascades: bool = False,
+) -> io.BytesIO:
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
 
-    report = compute_antifraud_report(days=days, farm_id=farm_id, min_risk=min_risk)
+    report = compute_antifraud_report(
+        days=days, farm_id=farm_id, min_risk=min_risk,
+        date_from=date_from, date_to=date_to, include_cascades=include_cascades,
+    )
     wb = Workbook()
 
     ws1 = wb.active
@@ -2195,6 +2348,9 @@ class AntifraudExportBody(BaseModel):
     days: int = 7
     farm_id: str = "0"
     min_risk: int = 0
+    date_from: Optional[str] = None
+    date_to: Optional[str] = None
+    include_cascades: bool = False
 
 
 @app.get("/api/admin/audit/analytics")
@@ -2206,11 +2362,14 @@ def api_admin_audit_analytics(request: Request, days: int = Query(7, ge=1, le=90
 @app.get("/api/admin/antifraud")
 def api_admin_antifraud(
     request: Request,
-    days: int = Query(7, ge=1, le=90),
+    days: int = Query(7, ge=1, le=365),
     farm_id: str = Query("0"),
     min_risk: int = Query(0, ge=0, le=100),
     actor: str = Query(""),
     review_status: str = Query("all"),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    include_cascades: bool = Query(False),
 ):
     require_admin_from_request(request)
     return compute_antifraud_report(
@@ -2219,6 +2378,9 @@ def api_admin_antifraud(
         min_risk=min_risk,
         actor_filter=actor,
         review_filter=review_status,
+        date_from=date_from,
+        date_to=date_to,
+        include_cascades=include_cascades,
     )
 
 
@@ -2236,7 +2398,13 @@ def api_admin_antifraud_review(request: Request, body: AntifraudReviewBody):
 async def api_admin_antifraud_send_xlsx(request: Request, body: AntifraudExportBody):
     admin_user = require_admin_from_request(request)
     xlsx_buf = await asyncio.to_thread(
-        export_antifraud_xlsx, days=body.days, farm_id=body.farm_id, min_risk=body.min_risk
+        export_antifraud_xlsx,
+        days=body.days,
+        farm_id=body.farm_id,
+        min_risk=body.min_risk,
+        date_from=body.date_from,
+        date_to=body.date_to,
+        include_cascades=body.include_cascades,
     )
     filename = f"antifraud_report_{body.days}d_f{body.farm_id}.xlsx"
     await bot.send_document(

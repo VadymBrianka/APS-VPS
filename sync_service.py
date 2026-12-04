@@ -32,7 +32,7 @@ CF_TOKEN_DURATION = int(os.getenv("CF_TOKEN_DURATION", 60))
 INITIAL_SINCE = os.getenv("INITIAL_SINCE", "2026-10-25T00:00:00Z")
 SYNC_INTERVAL_SECONDS = int(os.getenv("SYNC_INTERVAL_SECONDS", 300))
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
-CRITICAL_AUDIT_TABLES = {"death", "farrowing", "sow", "litter", "weaning", "service"}
+CRITICAL_AUDIT_TABLES = {"death", "farrowing", "mating", "pregnancy_scan", "weaning", "fostering", "litter"}
 SENSITIVE_AUDIT_FIELDS = {
     "liveborn", "stillborn", "mummified", "count", "quantity", "weight",
     "death_type_id", "location_id", "farm_id", "status", "reason", "is_dead",
