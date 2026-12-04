@@ -6,6 +6,9 @@
   <title>CloudFarms Analytics</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = { darkMode: 'class' };
+  </script>
   <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
@@ -13,16 +16,17 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
-    :root {
-      color-scheme: light;
-    }
-
     html, body {
       min-height: 100%;
       background: #f8fafc;
       font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
       color: #0f172a;
       -webkit-tap-highlight-color: transparent;
+    }
+
+    html.dark, html.dark body {
+      background: #020617;
+      color: #f1f5f9;
     }
 
     .tabular-nums {
@@ -37,6 +41,11 @@
       box-shadow: 2px 0 6px -2px rgba(15, 23, 42, 0.08);
     }
 
+    html.dark .sticky-col {
+      background: #0f172a;
+      box-shadow: 2px 0 6px -2px rgba(0, 0, 0, 0.4);
+    }
+
     .report-table thead th {
       position: sticky;
       top: 0;
@@ -49,8 +58,53 @@
       color: #ffffff;
     }
 
+    html.dark .report-table thead .sticky-col {
+      background: #1e293b;
+    }
+
     .report-table tr.is-current-row .sticky-col {
       background: #eff6ff;
+    }
+
+    html.dark .report-table tr.is-current-row .sticky-col {
+      background: #1e3a8a;
+    }
+
+    html.dark .bg-white {
+      background-color: #0f172a !important;
+    }
+    html.dark .bg-slate-50,
+    html.dark .bg-slate-50\/50,
+    html.dark .bg-slate-50\/40,
+    html.dark .bg-slate-100 {
+      background-color: #1e293b !important;
+    }
+    html.dark .bg-slate-200\/70 {
+      background-color: #1e293b !important;
+    }
+    html.dark .text-slate-900,
+    html.dark .text-slate-800,
+    html.dark .text-slate-700 {
+      color: #f1f5f9 !important;
+    }
+    html.dark .text-slate-600,
+    html.dark .text-slate-500 {
+      color: #94a3b8 !important;
+    }
+    html.dark .border-slate-200,
+    html.dark .border-slate-200\/80,
+    html.dark .border-slate-100 {
+      border-color: #1e293b !important;
+    }
+    html.dark .divide-slate-100 > :not([hidden]) ~ :not([hidden]) {
+      border-color: #1e293b !important;
+    }
+    html.dark input,
+    html.dark select,
+    html.dark textarea {
+      background-color: #1e293b !important;
+      color: #f1f5f9 !important;
+      border-color: #334155 !important;
     }
 
     .report-table th,
@@ -75,7 +129,7 @@
     }
   </style>
 </head>
-<body class="bg-slate-50 text-slate-900 antialiased pb-24 md:pb-10">
+<body class="bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 antialiased pb-24 md:pb-10 transition-colors">
   <div id="root">
     <div id="app-status" style="max-width: 480px; margin: 40px auto; padding: 24px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; color: #475569; font: 14px Inter, Arial, sans-serif; text-align: center; box-shadow: 0 4px 20px rgba(15,23,42,0.05);">
       Завантаження CloudFarms Analytics...
@@ -1084,6 +1138,11 @@
 
     function App() {
       const initData = tg?.initData || "";
+      const [theme, setTheme] = useState(() => {
+        const saved = localStorage.getItem("cf_theme");
+        if (saved === "dark" || saved === "light") return saved;
+        return tg?.colorScheme === "dark" ? "dark" : "light";
+      });
       const [activeTab, setActiveTab] = useState("reports");
       const [isAdmin, setIsAdmin] = useState(false);
       const [tgUser, setTgUser] = useState(null);
@@ -1096,6 +1155,54 @@
       const [loadingDepts, setLoadingDepts] = useState(false);
       const [loadingReport, setLoadingReport] = useState(false);
       const [error, setError] = useState(null);
+      const [pngPreview, setPngPreview] = useState(null);
+      const [loadingPng, setLoadingPng] = useState(false);
+
+      useEffect(() => {
+        const isDark = theme === "dark";
+        document.documentElement.classList.toggle("dark", isDark);
+        localStorage.setItem("cf_theme", theme);
+        if (tg?.setHeaderColor) tg.setHeaderColor(isDark ? "#0f172a" : "#ffffff");
+        if (tg?.setBackgroundColor) tg.setBackgroundColor(isDark ? "#020617" : "#f8fafc");
+      }, [theme]);
+
+      const handleOpenPng = async () => {
+        if (!selectedDept || loadingPng) return;
+        setLoadingPng(true);
+        try {
+          const url = `/api/report/image?farm_id=${farmId}&location_id=${selectedDept}&include_babyroom=${includeBabyroom}&include_sows=${includeSows}`;
+          const res = await fetch(url);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const blob = await res.blob();
+          const objUrl = URL.createObjectURL(blob);
+          setPngPreview({ url: objUrl, filename: `report_${farmId}_${selectedDept}.png`, apiUrl: `${window.location.origin}${url}` });
+        } catch (err) {
+          setError("Не вдалося сформувати PNG-звіт");
+        } finally {
+          setLoadingPng(false);
+        }
+      };
+
+      const closePngPreview = () => {
+        if (pngPreview?.url) URL.revokeObjectURL(pngPreview.url);
+        setPngPreview(null);
+      };
+
+      const triggerPngSave = () => {
+        if (!pngPreview) return;
+        if (tg?.downloadFile) {
+          try {
+            tg.downloadFile({ url: pngPreview.apiUrl, file_name: pngPreview.filename });
+            return;
+          } catch (_) {}
+        }
+        const a = document.createElement("a");
+        a.href = pngPreview.url;
+        a.download = pngPreview.filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      };
 
       useEffect(() => {
         if (!initData) return;
@@ -1185,28 +1292,28 @@
       return (
         <div class="min-h-screen">
           {/* Верхній sticky header */}
-          <header class="sticky top-0 z-30 bg-white/90 backdrop-blur-md border-b border-slate-200/80">
+          <header class="sticky top-0 z-30 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800">
             <div class="max-w-6xl mx-auto px-3 sm:px-5 h-14 flex items-center justify-between gap-3">
               <div class="flex items-center gap-2.5">
                 <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center font-extrabold text-sm shadow-sm">
                   CF
                 </div>
                 <div>
-                  <div class="text-sm font-bold text-slate-900 leading-tight">CloudFarms</div>
-                  <div class="text-[10px] font-medium text-slate-500">Аналітика та звернення</div>
+                  <div class="text-sm font-bold text-slate-900 dark:text-white leading-tight">CloudFarms</div>
+                  <div class="text-[10px] font-medium text-slate-500 dark:text-slate-400">Аналітика та звернення</div>
                 </div>
               </div>
 
               {/* Десктопна навігація */}
-              <nav class="hidden md:flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+              <nav class="hidden md:flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl">
                 {navItems.map(n => (
                   <button
                     key={n.id}
                     onClick={() => setActiveTab(n.id)}
                     class={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-all ${
                       activeTab === n.id
-                        ? (n.id === "admin" ? "bg-slate-900 text-white shadow-sm" : "bg-white text-slate-900 shadow-sm")
-                        : "text-slate-600 hover:text-slate-900"
+                        ? (n.id === "admin" ? "bg-slate-900 dark:bg-blue-600 text-white shadow-sm" : "bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-sm")
+                        : "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
                     }`}
                   >
                     {n.icon} {n.label}
@@ -1214,12 +1321,22 @@
                 ))}
               </nav>
 
-              {tgUser && (
-                <div class="hidden sm:flex items-center gap-2 text-xs text-slate-600 bg-slate-100 px-2.5 py-1 rounded-full">
-                  <span>{isAdmin ? "👑" : "👤"}</span>
-                  <span class="font-medium truncate max-w-[120px]">{tgUser.first_name}</span>
-                </div>
-              )}
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+                  title="Перемкнути тему"
+                  class="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center justify-center text-base transition-colors"
+                >
+                  {theme === "dark" ? "☀️" : "🌙"}
+                </button>
+                {tgUser && (
+                  <div class="hidden sm:flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 px-2.5 py-1.5 rounded-xl">
+                    <span>{isAdmin ? "👑" : "👤"}</span>
+                    <span class="font-medium truncate max-w-[120px]">{tgUser.first_name}</span>
+                  </div>
+                )}
+              </div>
             </div>
           </header>
 
@@ -1330,16 +1447,16 @@
                 {/* Таблиця звіту */}
                 {!loadingReport && reportData.length > 0 && (
                   <div class="bg-white rounded-2xl shadow-sm border border-slate-200/80 overflow-hidden">
-                    <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
-                      <div class="text-xs font-bold text-slate-800">Деталізація по періодах</div>
-                      <a
-                        href={`/api/report/image?farm_id=${farmId}&location_id=${selectedDept}&include_babyroom=${includeBabyroom}&include_sows=${includeSows}`}
-                        target="_blank"
-                        download={`report_${farmId}_${selectedDept}.png`}
-                        class="px-3 py-1.5 text-xs font-semibold rounded-xl bg-slate-900 text-white hover:bg-slate-800 transition-all shadow-sm"
+                    <div class="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+                      <div class="text-xs font-bold text-slate-800 dark:text-slate-100">Деталізація по періодах</div>
+                      <button
+                        type="button"
+                        onClick={handleOpenPng}
+                        disabled={loadingPng}
+                        class="px-3 py-1.5 text-xs font-semibold rounded-xl bg-slate-900 dark:bg-blue-600 text-white hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-50 transition-all shadow-sm"
                       >
-                        🖼️ Завантажити PNG
-                      </a>
+                        {loadingPng ? "⏳ Формування..." : "🖼️ Переглянути / PNG"}
+                      </button>
                     </div>
                     <div class="overflow-x-auto max-h-[65vh]">
                       <table class="report-table w-full text-xs text-center border-collapse text-slate-700 tabular-nums">
@@ -1426,8 +1543,35 @@
             )}
           </main>
 
+          {/* Модальне вікно перегляду PNG (щоб не блокувати навігацію в Telegram) */}
+          {pngPreview && (
+            <div class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-3">
+              <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl border border-slate-200 dark:border-slate-700 animate-fade-up">
+                <div class="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={closePngPreview}
+                    class="px-3 py-1.5 text-xs font-semibold rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700"
+                  >
+                    ⬅️ Назад до звіту
+                  </button>
+                  <button
+                    type="button"
+                    onClick={triggerPngSave}
+                    class="px-3.5 py-1.5 text-xs font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 shadow-sm"
+                  >
+                    💾 Зберегти PNG
+                  </button>
+                </div>
+                <div class="p-3 overflow-auto flex-1 flex items-center justify-center bg-slate-100 dark:bg-slate-950">
+                  <img src={pngPreview.url} alt="Звіт PNG" class="max-w-full h-auto rounded-lg shadow" />
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Мобільна нижня навігація (Tab Bar) */}
-          <nav class="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200/80 px-2 py-1.5 flex justify-around">
+          <nav class="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200/80 dark:border-slate-800 px-2 py-1.5 flex justify-around">
             {navItems.map(n => {
               const active = activeTab === n.id;
               return (
@@ -1436,8 +1580,8 @@
                   onClick={() => setActiveTab(n.id)}
                   class={`flex flex-col items-center justify-center py-1 px-3 rounded-xl transition-all ${
                     active
-                      ? (n.id === "admin" ? "text-slate-900 font-bold" : "text-blue-600 font-bold")
-                      : "text-slate-500 font-medium"
+                      ? (n.id === "admin" ? "text-slate-900 dark:text-white font-bold" : "text-blue-600 dark:text-blue-400 font-bold")
+                      : "text-slate-500 dark:text-slate-400 font-medium"
                   }`}
                 >
                   <span class="text-lg leading-none">{n.icon}</span>
