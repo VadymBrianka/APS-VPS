@@ -32,7 +32,11 @@ CF_TOKEN_DURATION = int(os.getenv("CF_TOKEN_DURATION", 60))
 INITIAL_SINCE = os.getenv("INITIAL_SINCE", "2026-10-25T00:00:00Z")
 SYNC_INTERVAL_SECONDS = int(os.getenv("SYNC_INTERVAL_SECONDS", 300))
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
-CRITICAL_AUDIT_TABLES = {"death", "farrowing", "sow", "litter"}
+CRITICAL_AUDIT_TABLES = {"death", "farrowing", "sow", "litter", "weaning", "service"}
+SENSITIVE_AUDIT_FIELDS = {
+    "liveborn", "stillborn", "mummified", "count", "quantity", "weight",
+    "death_type_id", "location_id", "farm_id", "status", "reason", "is_dead",
+}
 
 TABLE_SCHEMAS = {}
 ACCOUNT_CACHE = {}
@@ -493,7 +497,7 @@ def _insert_audit_record(
 
 
 def _send_critical_delete_alerts(main_conn, alerts: list[dict]):
-    """Надсилає адміністраторам сповіщення в Telegram при видаленні критичних записів."""
+    """Надсилає адміністраторам сповіщення в Telegram при підозрілих діях (видалення / зміни крит. полів)."""
     if not BOT_TOKEN or not alerts:
         return
     try:
@@ -502,11 +506,14 @@ def _send_critical_delete_alerts(main_conn, alerts: list[dict]):
             admin_ids = [r[0] for r in cur.fetchall()]
         if not admin_ids:
             return
-        lines = ["🚨 <b>Антифрод-алерт: видалення записів у CloudFarms</b>"]
+        lines = ["🚨 <b>Антифрод-алерт у CloudFarms</b>"]
         for a in alerts[:10]:
-            lines.append(f"• <code>{a['table']}</code> ({a['pk']}) — 👤 {a['actor'] or 'Невідомо'}")
+            lines.append(
+                f"• <b>{a['kind']}</b> <code>{a['table']}</code> ({a['pk']}) — "
+                f"👤 {a['actor'] or 'Невідомо'}{a.get('detail', '')}"
+            )
         if len(alerts) > 10:
-            lines.append(f"<i>...та ще {len(alerts) - 10} видалень</i>")
+            lines.append(f"<i>...та ще {len(alerts) - 10} підозрілих подій</i>")
         text = "\n".join(lines)
         for aid in admin_ids:
             try:
@@ -572,6 +579,20 @@ def process_delta_table(conn, table_name: str, payload: dict, audit_conn=None, d
                         changed_by_id=actor_id,
                         changed_fields=changed_fields,
                     )
+                    if delete_alerts is not None and table_name in CRITICAL_AUDIT_TABLES:
+                        sens_hits = [
+                            f"{c}: {changed_fields[c]['old']}→{changed_fields[c]['new']}"
+                            for c in changed_fields if c in SENSITIVE_AUDIT_FIELDS
+                        ]
+                        if sens_hits:
+                            pk_str = ", ".join(f"{k}={item.get(k)}" for k in keys)
+                            delete_alerts.append({
+                                "kind": "✏️ Зміна крит. поля",
+                                "table": table_name,
+                                "pk": pk_str,
+                                "actor": actor_name,
+                                "detail": f" [{', '.join(sens_hits[:3])}]",
+                            })
 
         col_identifiers = [sql.Identifier(col) for col in columns]
         key_identifiers = [sql.Identifier(k) for k in keys]
@@ -633,7 +654,13 @@ def process_delta_table(conn, table_name: str, payload: dict, audit_conn=None, d
                 )
                 if delete_alerts is not None and table_name in CRITICAL_AUDIT_TABLES:
                     pk_str = ", ".join(f"{k}={old_row.get(k)}" for k in keys)
-                    delete_alerts.append({"table": table_name, "pk": pk_str, "actor": actor_name})
+                    delete_alerts.append({
+                        "kind": "🗑️ Видалення",
+                        "table": table_name,
+                        "pk": pk_str,
+                        "actor": actor_name,
+                        "detail": "",
+                    })
 
         where_clauses = [
             sql.SQL("{col} = {placeholder}").format(

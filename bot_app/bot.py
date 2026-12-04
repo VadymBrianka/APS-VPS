@@ -403,6 +403,359 @@ def get_audit_analytics(days: int = 7) -> dict:
         conn.close()
 
 
+ANTIFRAUD_CRITICAL_TABLES = {"death", "farrowing", "sow", "litter", "weaning", "service"}
+ANTIFRAUD_SENSITIVE_FIELDS = {
+    "liveborn", "stillborn", "mummified", "count", "quantity", "weight",
+    "death_type_id", "location_id", "farm_id", "status", "reason", "is_dead",
+}
+ANTIFRAUD_DATE_FIELDS = ("death_date", "farrowing_date", "weaning_date", "service_date", "create_date")
+
+
+def ensure_antifraud_table(audit_conn):
+    with audit_conn.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS antifraud_reviews (
+                audit_event_id BIGINT PRIMARY KEY,
+                status VARCHAR(24) NOT NULL,
+                comment TEXT,
+                reviewed_by BIGINT,
+                reviewed_by_name TEXT,
+                reviewed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        """)
+    audit_conn.commit()
+
+
+def _parse_business_date(snapshot: dict) -> Optional[datetime]:
+    if not isinstance(snapshot, dict):
+        return None
+    for k in ANTIFRAUD_DATE_FIELDS:
+        val = snapshot.get(k)
+        if not val:
+            continue
+        try:
+            s = str(val).strip()
+            if len(s) == 10:
+                return datetime.fromisoformat(s).replace(tzinfo=timezone.utc)
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            continue
+    return None
+
+
+def compute_antifraud_report(
+    days: int = 7,
+    farm_id=None,
+    min_risk: int = 0,
+    actor_filter: str = "",
+    review_filter: str = "all",
+) -> dict:
+    conn = get_audit_db()
+    if not conn:
+        return {
+            "summary": {"total_events": 0, "flagged_count": 0, "critical_count": 0, "high_count": 0, "critical_deletes": 0, "retroactive_edits": 0, "night_ops": 0, "unreviewed_count": 0},
+            "actor_risks": [],
+            "flagged_events": [],
+        }
+
+    since_dt = datetime.now(timezone.utc) - timedelta(days=days)
+    db_farm_id = _resolve_farm_db_id(farm_id)
+    try:
+        ensure_antifraud_table(conn)
+        clauses = ["e.audit_changed_at >= %s"]
+        params: list = [since_dt]
+        if db_farm_id is not None:
+            clauses.append("e.farm_id = %s")
+            params.append(db_farm_id)
+        if actor_filter and actor_filter.strip():
+            clauses.append("COALESCE(e.audit_changed_by, 'Невідомо') ILIKE %s")
+            params.append(f"%{actor_filter.strip()}%")
+
+        where_sql = "WHERE " + " AND ".join(clauses)
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT e.id, e.table_name, e.record_pk, e.farm_id, e.audit_action,
+                       e.audit_changed_at, e.audit_changed_by, e.audit_changed_fields,
+                       e.record_snapshot,
+                       r.status AS review_status, r.comment AS review_comment,
+                       r.reviewed_by_name, r.reviewed_at
+                FROM audit_events e
+                LEFT JOIN antifraud_reviews r ON r.audit_event_id = e.id
+                {where_sql}
+                ORDER BY e.audit_changed_at DESC
+                LIMIT 2500;
+                """,
+                params,
+            )
+            rows = cur.fetchall()
+
+        # Підрахунок масових сплесків по акторах
+        actor_counts = {}
+        for r in rows:
+            act = r.get("audit_changed_by") or "Невідомо"
+            st = actor_counts.setdefault(act, {"updates": 0, "deletes": 0})
+            if r["audit_action"] == "DELETED":
+                st["deletes"] += 1
+            else:
+                st["updates"] += 1
+
+        kyiv_tz = timezone(timedelta(hours=2))
+        actor_stats = {}
+        flagged_events = []
+
+        summary = {
+            "total_events": len(rows),
+            "flagged_count": 0,
+            "critical_count": 0,
+            "high_count": 0,
+            "critical_deletes": 0,
+            "retroactive_edits": 0,
+            "night_ops": 0,
+            "unreviewed_count": 0,
+        }
+
+        for r in rows:
+            score = 0
+            reasons = []
+            tbl = r["table_name"]
+            action = r["audit_action"]
+            actor = r.get("audit_changed_by") or "Невідомо"
+            changed_at = r.get("audit_changed_at")
+            if isinstance(changed_at, str):
+                changed_at = datetime.fromisoformat(changed_at.replace("Z", "+00:00"))
+            elif changed_at and changed_at.tzinfo is None:
+                changed_at = changed_at.replace(tzinfo=timezone.utc)
+
+            changed_fields = r.get("audit_changed_fields") or {}
+            snapshot = r.get("record_snapshot") or {}
+
+            is_crit_delete = False
+            is_retro = False
+            is_sensitive = False
+            is_night = False
+
+            # 1. Видалення
+            if action == "DELETED":
+                if tbl in ANTIFRAUD_CRITICAL_TABLES:
+                    score += 50
+                    reasons.append(f"🗑️ Видалення критичної таблиці ({tbl})")
+                    is_crit_delete = True
+                else:
+                    score += 25
+                    reasons.append(f"🗑️ Видалення запису ({tbl})")
+
+            # 2. Зміна чутливих числових/статусних полів
+            if action == "UPDATED" and changed_fields:
+                sens_cols = [c for c in changed_fields.keys() if c in ANTIFRAUD_SENSITIVE_FIELDS]
+                if sens_cols:
+                    score += 30 if tbl in ANTIFRAUD_CRITICAL_TABLES else 20
+                    reasons.append(f"🔢 Змінено крит. поля: {', '.join(sens_cols[:3])}")
+                    is_sensitive = True
+
+            # 3. Редагування/видалення заднім числом
+            biz_dt = _parse_business_date(snapshot)
+            if biz_dt and changed_at:
+                lag_days = (changed_at - biz_dt).total_seconds() / 86400.0
+                if lag_days > 7:
+                    score += 40
+                    reasons.append(f"⏳ Заднім числом (-{int(lag_days)} дн.)")
+                    is_retro = True
+                elif lag_days > 2:
+                    score += 25
+                    reasons.append(f"⏳ Запізніла правка (-{int(lag_days)} дн.)")
+                    is_retro = True
+
+            # 4. Нічна активність (22:00 - 06:00 за Києвом)
+            if changed_at:
+                local_hour = changed_at.astimezone(kyiv_tz).hour
+                if local_hour >= 22 or local_hour < 6:
+                    score += 20
+                    reasons.append(f"🌙 Нічна операція ({changed_at.astimezone(kyiv_tz).strftime('%H:%M')})")
+                    is_night = True
+
+            # 5. Масовий сплеск активності
+            ac = actor_counts.get(actor, {})
+            if ac.get("deletes", 0) >= 10 or ac.get("updates", 0) >= 25:
+                score += 20
+                reasons.append("⚡ Масова активність")
+
+            score = min(score, 100)
+            if score == 0:
+                continue
+
+            risk_level = "critical" if score >= 70 else ("high" if score >= 40 else "medium")
+            rev_status = r.get("review_status") or "pending"
+
+            summary["flagged_count"] += 1
+            if score >= 70:
+                summary["critical_count"] += 1
+            elif score >= 40:
+                summary["high_count"] += 1
+            if is_crit_delete:
+                summary["critical_deletes"] += 1
+            if is_retro:
+                summary["retroactive_edits"] += 1
+            if is_night:
+                summary["night_ops"] += 1
+            if rev_status == "pending":
+                summary["unreviewed_count"] += 1
+
+            ast = actor_stats.setdefault(actor, {
+                "actor": actor,
+                "max_risk": 0,
+                "total_risk": 0,
+                "flagged_count": 0,
+                "deletes_count": 0,
+                "retroactive_count": 0,
+                "sensitive_count": 0,
+                "night_count": 0,
+            })
+            ast["max_risk"] = max(ast["max_risk"], score)
+            ast["total_risk"] += score
+            ast["flagged_count"] += 1
+            if action == "DELETED":
+                ast["deletes_count"] += 1
+            if is_retro:
+                ast["retroactive_count"] += 1
+            if is_sensitive:
+                ast["sensitive_count"] += 1
+            if is_night:
+                ast["night_count"] += 1
+
+            if score < min_risk:
+                continue
+            if review_filter != "all" and rev_status != review_filter:
+                continue
+
+            rev_at = r.get("reviewed_at")
+            flagged_events.append({
+                "id": r["id"],
+                "table_name": tbl,
+                "record_pk": r.get("record_pk"),
+                "farm_id": r.get("farm_id"),
+                "farm_label": _farm_label_by_db_id(r.get("farm_id")),
+                "audit_action": action,
+                "audit_changed_at": changed_at.isoformat() if changed_at else None,
+                "audit_changed_by": actor,
+                "audit_changed_fields": changed_fields,
+                "record_snapshot": snapshot,
+                "risk_score": score,
+                "risk_level": risk_level,
+                "reasons": reasons,
+                "review_status": rev_status,
+                "review_comment": r.get("review_comment") or "",
+                "reviewed_by_name": r.get("reviewed_by_name") or "",
+                "reviewed_at": rev_at.isoformat() if isinstance(rev_at, datetime) else rev_at,
+            })
+
+        flagged_events.sort(key=lambda x: (x["risk_score"], x["audit_changed_at"] or ""), reverse=True)
+        actor_risks = sorted(
+            actor_stats.values(),
+            key=lambda a: (a["max_risk"], a["deletes_count"], a["total_risk"]),
+            reverse=True,
+        )
+        return {
+            "summary": summary,
+            "actor_risks": actor_risks[:20],
+            "flagged_events": flagged_events[:120],
+        }
+    finally:
+        conn.close()
+
+
+def save_antifraud_review(event_id: int, status: str, comment: str, admin_id: int, admin_name: str):
+    conn = get_audit_db()
+    if not conn:
+        raise HTTPException(status_code=503, detail="БД аудиту не підключена")
+    try:
+        ensure_antifraud_table(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO antifraud_reviews (audit_event_id, status, comment, reviewed_by, reviewed_by_name, reviewed_at)
+                VALUES (%s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (audit_event_id) DO UPDATE SET
+                    status = EXCLUDED.status,
+                    comment = EXCLUDED.comment,
+                    reviewed_by = EXCLUDED.reviewed_by,
+                    reviewed_by_name = EXCLUDED.reviewed_by_name,
+                    reviewed_at = NOW();
+                """,
+                (event_id, status, comment, admin_id, admin_name),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def export_antifraud_xlsx(days: int = 7, farm_id=None, min_risk: int = 0) -> io.BytesIO:
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+
+    report = compute_antifraud_report(days=days, farm_id=farm_id, min_risk=min_risk)
+    wb = Workbook()
+
+    ws1 = wb.active
+    ws1.title = "Підозрілі події"
+    ws1.append(["ID", "Ризик", "Рівень", "Причини", "Таблиця", "Дія", "Ферма", "PK", "Користувач", "Час", "Зміни", "Статус перевірки", "Коментар"])
+    hdr_fill = PatternFill("solid", fgColor="0F172A")
+    hdr_font = Font(bold=True, color="FFFFFF")
+    for c in ws1[1]:
+        c.fill = hdr_fill
+        c.font = hdr_font
+        c.alignment = Alignment(horizontal="center")
+
+    crit_fill = PatternFill("solid", fgColor="FEE2E2")
+    high_fill = PatternFill("solid", fgColor="FEF3C7")
+
+    for ev in report["flagged_events"]:
+        pk_str = ", ".join(f"{k}={v}" for k, v in (ev.get("record_pk") or {}).items())
+        diff_str = "; ".join(f"{k}: {v.get('old')} -> {v.get('new')}" for k, v in (ev.get("audit_changed_fields") or {}).items())
+        ws1.append([
+            ev["id"],
+            ev["risk_score"],
+            ev["risk_level"].upper(),
+            " | ".join(ev["reasons"]),
+            ev["table_name"],
+            ev["audit_action"],
+            ev["farm_label"],
+            pk_str,
+            ev["audit_changed_by"],
+            (ev.get("audit_changed_at") or "")[:19].replace("T", " "),
+            diff_str,
+            ev["review_status"],
+            ev.get("review_comment") or "",
+        ])
+        r_idx = ws1.max_row
+        if ev["risk_level"] == "critical":
+            ws1.cell(row=r_idx, column=2).fill = crit_fill
+        elif ev["risk_level"] == "high":
+            ws1.cell(row=r_idx, column=2).fill = high_fill
+
+    for idx, w in enumerate([10, 10, 12, 42, 18, 12, 16, 18, 24, 20, 40, 18, 28], start=1):
+        ws1.column_dimensions[ws1.cell(row=1, column=idx).column_letter].width = w
+
+    ws2 = wb.create_sheet("Рейтинг ризику")
+    ws2.append(["Користувач", "Макс. ризик", "Сумарний ризик", "Підозрілих подій", "Видалень", "Заднім числом", "Крит. полів", "Нічних"])
+    for c in ws2[1]:
+        c.fill = hdr_fill
+        c.font = hdr_font
+    for a in report["actor_risks"]:
+        ws2.append([
+            a["actor"], a["max_risk"], a["total_risk"], a["flagged_count"],
+            a["deletes_count"], a["retroactive_count"], a["sensitive_count"], a["night_count"],
+        ])
+    for idx, w in enumerate([28, 14, 16, 18, 12, 16, 14, 12], start=1):
+        ws2.column_dimensions[ws2.cell(row=1, column=idx).column_letter].width = w
+
+    out = io.BytesIO()
+    wb.save(out)
+    out.seek(0)
+    return out
+
+
 def verify_telegram_init_data(init_data: str) -> dict | None:
     """Перевіряє підпис Telegram WebApp initData через BOT_TOKEN."""
     if not init_data or not BOT_TOKEN:
@@ -1832,10 +2185,66 @@ async def api_report_send_csv(request: Request, body: ReportSendCsvBody):
     return {"status": "ok", "filename": filename}
 
 
+class AntifraudReviewBody(BaseModel):
+    event_id: int
+    status: str
+    comment: str = ""
+
+
+class AntifraudExportBody(BaseModel):
+    days: int = 7
+    farm_id: str = "0"
+    min_risk: int = 0
+
+
 @app.get("/api/admin/audit/analytics")
 def api_admin_audit_analytics(request: Request, days: int = Query(7, ge=1, le=90)):
     require_admin_from_request(request)
     return get_audit_analytics(days=days)
+
+
+@app.get("/api/admin/antifraud")
+def api_admin_antifraud(
+    request: Request,
+    days: int = Query(7, ge=1, le=90),
+    farm_id: str = Query("0"),
+    min_risk: int = Query(0, ge=0, le=100),
+    actor: str = Query(""),
+    review_status: str = Query("all"),
+):
+    require_admin_from_request(request)
+    return compute_antifraud_report(
+        days=days,
+        farm_id=farm_id,
+        min_risk=min_risk,
+        actor_filter=actor,
+        review_filter=review_status,
+    )
+
+
+@app.post("/api/admin/antifraud/review")
+def api_admin_antifraud_review(request: Request, body: AntifraudReviewBody):
+    admin_user = require_admin_from_request(request)
+    if body.status not in ("pending", "reviewed_ok", "confirmed_fraud"):
+        raise HTTPException(status_code=400, detail="Некоректний статус перевірки")
+    admin_name = admin_user.get("first_name") or admin_user.get("username") or str(admin_user["id"])
+    save_antifraud_review(body.event_id, body.status, body.comment.strip(), int(admin_user["id"]), admin_name)
+    return {"status": "ok"}
+
+
+@app.post("/api/admin/antifraud/send-xlsx")
+async def api_admin_antifraud_send_xlsx(request: Request, body: AntifraudExportBody):
+    admin_user = require_admin_from_request(request)
+    xlsx_buf = await asyncio.to_thread(
+        export_antifraud_xlsx, days=body.days, farm_id=body.farm_id, min_risk=body.min_risk
+    )
+    filename = f"antifraud_report_{body.days}d_f{body.farm_id}.xlsx"
+    await bot.send_document(
+        int(admin_user["id"]),
+        document=BufferedInputFile(xlsx_buf.getvalue(), filename=filename),
+        caption=f"🚨 Антифрод-звіт (останні {body.days} дн., мін. ризик: {body.min_risk})",
+    )
+    return {"status": "ok", "filename": filename}
 
 
 @app.post("/api/feedbacks")
@@ -2146,6 +2555,7 @@ def build_dept_keyboard(farm_num: int, locations: list):
 
 def build_admin_main_keyboard(new_feedbacks: int = 0):
     builder = InlineKeyboardBuilder()
+    builder.button(text="🚨 Антифрод-звіт", callback_data="af:7:0")
     builder.button(text="🛡️ Аудит змін (CloudFarms)", callback_data="aa:ALL:0:7d:new:0:0")
     builder.button(text="👥 Список користувачів", callback_data="admin_users_0")
     
@@ -2817,6 +3227,75 @@ async def cb_admin_audit_csv(callback: types.CallbackQuery):
         caption=f"📥 Звіт аудиту ({action}, ферма: {farm or 'всі'}, період: {period})",
     )
     await callback.answer("Файл сформовано!")
+
+
+@dp.callback_query(F.data.startswith("af:"), AdminOnlyFilter())
+async def cb_admin_antifraud(callback: types.CallbackQuery):
+    parts = callback.data.split(":")
+    days = int(parts[1]) if len(parts) > 1 else 7
+    farm = int(parts[2]) if len(parts) > 2 else 0
+
+    report = await asyncio.to_thread(compute_antifraud_report, days=days, farm_id=farm, min_risk=20)
+    s = report["summary"]
+    actors = report["actor_risks"][:5]
+    events = report["flagged_events"][:5]
+
+    farm_lbl = "Усі ферми" if farm == 0 else f"Ферма №{farm}"
+    lines = [
+        f"🚨 <b>Антифрод-звіт ({days} дн. | {farm_lbl})</b>\n",
+        f"• <b>Підозрілих подій:</b> <code>{s['flagged_count']}</code> (🔴 крит.: <code>{s['critical_count']}</code>, 🟠 вис.: <code>{s['high_count']}</code>)",
+        f"• <b>Видалень крит. таблиць:</b> <code>{s['critical_deletes']}</code>",
+        f"• <b>Змін заднім числом:</b> <code>{s['retroactive_edits']}</code> | <b>Нічних:</b> <code>{s['night_ops']}</code>",
+        f"• <b>Неперевірених:</b> <code>{s['unreviewed_count']}</code>\n",
+    ]
+    if actors:
+        lines.append("<b>👤 Топ ризику по користувачах:</b>")
+        for a in actors:
+            lines.append(f"• {html.escape(a['actor'])}: макс. <b>{a['max_risk']}</b>/100 (подій: {a['flagged_count']}, видалень: {a['deletes_count']})")
+        lines.append("")
+    if events:
+        lines.append("<b>⚠️ Найкритичніші інциденти:</b>")
+        for ev in events:
+            icon = "🔴" if ev["risk_level"] == "critical" else "🟠"
+            lines.append(
+                f"{icon} <b>[{ev['risk_score']}]</b> <code>{html.escape(ev['table_name'])}</code> "
+                f"({html.escape(ev['audit_changed_by'])}) — {html.escape(', '.join(ev['reasons'][:2]))}"
+            )
+    else:
+        lines.append("✅ Підозрілих інцидентів за цей період не знайдено.")
+
+    builder = InlineKeyboardBuilder()
+    for d in (1, 7, 30):
+        mark = "✅ " if days == d else ""
+        builder.button(text=f"{mark}{d}д", callback_data=f"af:{d}:{farm}")
+    for f_code, f_name in [(0, "Всі"), (1, "Ф1"), (7, "Ф7"), (14, "Ф14")]:
+        mark = "✅ " if farm == f_code else ""
+        builder.button(text=f"{mark}{f_name}", callback_data=f"af:{days}:{f_code}")
+    builder.button(text="📊 Експорт Excel (.xlsx)", callback_data=f"af_xlsx:{days}:{farm}")
+    builder.button(text="⬅️ До адмін-панелі", callback_data="admin_home")
+    builder.adjust(3, 4, 1, 1)
+
+    text = "\n".join(lines)
+    try:
+        await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="HTML")
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e).lower():
+            await callback.message.answer(text, reply_markup=builder.as_markup(), parse_mode="HTML")
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("af_xlsx:"), AdminOnlyFilter())
+async def cb_admin_antifraud_xlsx(callback: types.CallbackQuery):
+    parts = callback.data.split(":")
+    days = int(parts[1]) if len(parts) > 1 else 7
+    farm = int(parts[2]) if len(parts) > 2 else 0
+    xlsx_buf = await asyncio.to_thread(export_antifraud_xlsx, days=days, farm_id=farm, min_risk=0)
+    filename = f"antifraud_{days}d_f{farm}.xlsx"
+    await callback.message.answer_document(
+        document=BufferedInputFile(xlsx_buf.getvalue(), filename=filename),
+        caption=f"🚨 Антифрод-звіт у Excel ({days} дн.)",
+    )
+    await callback.answer("Excel-звіт сформовано!")
 
 
 # --- Адмін-панель: Перегляд скарг і зауважень ---

@@ -934,6 +934,307 @@
       );
     }
 
+    function AntifraudPanel({ initData }) {
+      const [days, setDays] = useState(7);
+      const [farmId, setFarmId] = useState("0");
+      const [minRisk, setMinRisk] = useState(0);
+      const [reviewStatus, setReviewStatus] = useState("all");
+      const [actorFilter, setActorFilter] = useState("");
+      const [report, setReport] = useState(null);
+      const [loading, setLoading] = useState(true);
+      const [errMsg, setErrMsg] = useState(null);
+      const [expandedId, setExpandedId] = useState(null);
+      const [reviewingId, setReviewingId] = useState(null);
+      const [reviewComment, setReviewComment] = useState("");
+      const [exportMsg, setExportMsg] = useState(null);
+
+      const authHeaders = initData ? { "X-Telegram-Init-Data": initData } : {};
+
+      const loadReport = () => {
+        setLoading(true);
+        setErrMsg(null);
+        const params = new URLSearchParams({
+          days: String(days),
+          farm_id: farmId,
+          min_risk: String(minRisk),
+          actor: actorFilter,
+          review_status: reviewStatus,
+        });
+        fetchJson(`/api/admin/antifraud?${params.toString()}`, undefined, authHeaders)
+          .then(d => setReport(d))
+          .catch(err => setErrMsg(err.message || "Помилка завантаження антифрод-звіту"))
+          .finally(() => setLoading(false));
+      };
+
+      useEffect(() => {
+        loadReport();
+      }, [days, farmId, minRisk, reviewStatus, actorFilter, initData]);
+
+      const submitReview = async (eventId, status) => {
+        setReviewingId(eventId);
+        try {
+          const res = await fetch("/api/admin/antifraud/review", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...authHeaders },
+            body: JSON.stringify({ event_id: eventId, status, comment: reviewComment }),
+          });
+          if (res.ok) {
+            setReviewComment("");
+            loadReport();
+          }
+        } finally {
+          setReviewingId(null);
+        }
+      };
+
+      const sendXlsx = async () => {
+        setExportMsg(null);
+        try {
+          const res = await fetch("/api/admin/antifraud/send-xlsx", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...authHeaders },
+            body: JSON.stringify({ days, farm_id: farmId, min_risk: minRisk }),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          setExportMsg({ type: "ok", text: `✅ Звіт ${data.filename} надіслано вам у чат з ботом!` });
+        } catch (err) {
+          setExportMsg({ type: "err", text: `❌ Помилка: ${err.message}` });
+        }
+      };
+
+      const s = report?.summary || {};
+      const actors = report?.actor_risks || [];
+      const events = report?.flagged_events || [];
+
+      return (
+        <div class="space-y-4 animate-fade-up">
+          {/* KPI Антифроду */}
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div class="bg-white rounded-2xl p-3.5 shadow-sm border border-rose-200/80">
+              <div class="text-[11px] font-medium text-rose-700">🔴 Критичних (70+)</div>
+              <div class="text-xl font-extrabold text-rose-600 tabular-nums mt-0.5">{s.critical_count ?? 0}</div>
+            </div>
+            <div class="bg-white rounded-2xl p-3.5 shadow-sm border border-amber-200/80">
+              <div class="text-[11px] font-medium text-amber-700">🗑️ Видалень крит. табл.</div>
+              <div class="text-xl font-extrabold text-amber-600 tabular-nums mt-0.5">{s.critical_deletes ?? 0}</div>
+            </div>
+            <div class="bg-white rounded-2xl p-3.5 shadow-sm border border-slate-200/80">
+              <div class="text-[11px] font-medium text-slate-500">⏳ Заднім числом / 🌙 Ніч</div>
+              <div class="text-xl font-extrabold text-slate-900 tabular-nums mt-0.5">{s.retroactive_edits ?? 0} / {s.night_ops ?? 0}</div>
+            </div>
+            <div class="bg-white rounded-2xl p-3.5 shadow-sm border border-blue-200/80">
+              <div class="text-[11px] font-medium text-blue-700">🔎 Неперевірених</div>
+              <div class="text-xl font-extrabold text-blue-600 tabular-nums mt-0.5">{s.unreviewed_count ?? 0}</div>
+            </div>
+          </div>
+
+          {/* Фільтри */}
+          <div class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200/80 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-xs font-bold text-slate-900">🚨 Контроль ризиків та аномалій</div>
+              <div class="flex gap-2">
+                <button onClick={loadReport} class="px-3 py-1.5 text-xs font-semibold rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800">
+                  🔄 Оновити
+                </button>
+                <button onClick={sendXlsx} class="px-3 py-1.5 text-xs font-semibold rounded-xl bg-blue-600 hover:bg-blue-700 text-white shadow-sm">
+                  📊 Excel у чат
+                </button>
+              </div>
+            </div>
+
+            {exportMsg && (
+              <div class={`p-2.5 rounded-xl text-xs font-semibold ${
+                exportMsg.type === "ok" ? "bg-emerald-50 text-emerald-800 border border-emerald-200" : "bg-rose-50 text-rose-700 border border-rose-200"
+              }`}>
+                {exportMsg.text}
+              </div>
+            )}
+
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-2">
+              <select value={days} onChange={(e) => setDays(Number(e.target.value))} class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50">
+                <option value={1}>🕒 24 години</option>
+                <option value={7}>📅 7 днів</option>
+                <option value={30}>🗓️ 30 днів</option>
+                <option value={90}>📆 90 днів</option>
+              </select>
+
+              <select value={farmId} onChange={(e) => setFarmId(e.target.value)} class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50">
+                <option value="0">🏢 Усі ферми</option>
+                {FARMS.map(f => <option key={f.id} value={String(f.id)}>{f.name}</option>)}
+              </select>
+
+              <select value={minRisk} onChange={(e) => setMinRisk(Number(e.target.value))} class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50">
+                <option value={0}>Усі рівні ризику</option>
+                <option value={40}>🟠 Високий (40+)</option>
+                <option value={70}>🔴 Критичний (70+)</option>
+              </select>
+
+              <select value={reviewStatus} onChange={(e) => setReviewStatus(e.target.value)} class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50">
+                <option value="all">Усі статуси перевірки</option>
+                <option value="pending">⏳ Неперевірені</option>
+                <option value="reviewed_ok">✅ Перевірено (ОК)</option>
+                <option value="confirmed_fraud">🚩 Порушення</option>
+              </select>
+            </div>
+
+            <div class="relative">
+              <input
+                type="text"
+                value={actorFilter}
+                onChange={(e) => setActorFilter(e.target.value)}
+                placeholder="🔍 Фільтр за співробітником (клікніть нижче або введіть ім'я)..."
+                class="w-full pl-3.5 pr-8 py-2 text-xs rounded-xl border border-slate-200 bg-slate-50"
+              />
+              {actorFilter && (
+                <button onClick={() => setActorFilter("")} class="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">✕</button>
+              )}
+            </div>
+          </div>
+
+          {loading && <SkeletonRows count={3} />}
+          {errMsg && <div class="p-4 bg-rose-50 text-rose-700 border border-rose-200 rounded-2xl text-xs font-semibold">{errMsg}</div>}
+
+          {/* Рейтинг ризику користувачів */}
+          {!loading && actors.length > 0 && (
+            <div class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200/80 space-y-2.5">
+              <div class="text-xs font-bold text-slate-800">👤 Рейтинг ризику користувачів (натисніть для фільтрації)</div>
+              <div class="flex overflow-x-auto no-scrollbar gap-2 pb-1">
+                {actors.map((a, idx) => (
+                  <button
+                    key={idx}
+                    onClick={() => setActorFilter(actorFilter === a.actor ? "" : a.actor)}
+                    class={`p-3 rounded-xl border text-left shrink-0 min-w-[180px] transition-all ${
+                      actorFilter === a.actor ? "border-blue-600 bg-blue-50" : "border-slate-200 bg-slate-50 hover:bg-slate-100"
+                    }`}
+                  >
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-xs font-bold text-slate-900 truncate max-w-[125px]">{a.actor}</span>
+                      <span class={`px-2 py-0.5 text-[10px] font-extrabold rounded-full ${
+                        a.max_risk >= 70 ? "bg-rose-100 text-rose-700" : a.max_risk >= 40 ? "bg-amber-100 text-amber-800" : "bg-slate-200 text-slate-700"
+                      }`}>
+                        {a.max_risk}/100
+                      </span>
+                    </div>
+                    <div class="text-[11px] text-slate-500 mt-1 tabular-nums">
+                      Подій: {a.flagged_count} • 🗑️ {a.deletes_count} • ⏳ {a.retroactive_count}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Стрічка інцидентів */}
+          {!loading && events.length === 0 && !errMsg && (
+            <div class="bg-white rounded-2xl p-10 text-center text-xs text-slate-500 border border-slate-200/80">
+              ✅ Підозрілих інцидентів за обраними фільтрами не знайдено.
+            </div>
+          )}
+
+          {!loading && events.map(ev => {
+            const pkText = Object.entries(ev.record_pk || {}).map(([k, v]) => `${k}=${v}`).join(", ");
+            const changedEntries = Object.entries(ev.audit_changed_fields || {});
+            const isExpanded = expandedId === ev.id;
+            const riskBadge = ev.risk_level === "critical"
+              ? "bg-rose-100 text-rose-800 ring-1 ring-rose-500/30"
+              : ev.risk_level === "high"
+                ? "bg-amber-100 text-amber-800 ring-1 ring-amber-500/30"
+                : "bg-slate-100 text-slate-700";
+
+            return (
+              <div key={ev.id} class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200/80 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class={`px-2.5 py-0.5 text-[11px] font-extrabold rounded-full tabular-nums ${riskBadge}`}>
+                      {ev.risk_level === "critical" ? "🔴" : ev.risk_level === "high" ? "🟠" : "🟡"} Ризик {ev.risk_score}/100
+                    </span>
+                    <span class="font-mono text-xs font-bold text-slate-900 bg-slate-100 px-2 py-0.5 rounded-md">{ev.table_name}</span>
+                    <span class="font-mono text-xs text-slate-500">{pkText}</span>
+                  </div>
+                  <span class="text-[11px] text-slate-400 tabular-nums">{(ev.audit_changed_at || "").slice(0, 19).replace("T", " ")}</span>
+                </div>
+
+                <div class="flex flex-wrap gap-1.5">
+                  {(ev.reasons || []).map((rs, i) => (
+                    <span key={i} class="px-2 py-0.5 text-[11px] font-medium rounded-lg bg-rose-50 text-rose-700 border border-rose-200/70">
+                      {rs}
+                    </span>
+                  ))}
+                </div>
+
+                <div class="text-xs text-slate-600 flex flex-wrap gap-3">
+                  <span>🏢 <strong>{ev.farm_label}</strong></span>
+                  <span>👤 <strong>{ev.audit_changed_by}</strong></span>
+                  {ev.review_status !== "pending" && (
+                    <span class={`font-bold ${ev.review_status === "confirmed_fraud" ? "text-rose-600" : "text-emerald-600"}`}>
+                      {ev.review_status === "confirmed_fraud" ? "🚩 Підтверджене порушення" : "✅ Перевірено (ОК)"}
+                      {ev.reviewed_by_name ? ` (${ev.reviewed_by_name})` : ""}
+                    </span>
+                  )}
+                </div>
+
+                {changedEntries.length > 0 && (
+                  <div class="overflow-x-auto border border-slate-200 rounded-xl">
+                    <table class="w-full text-xs text-left">
+                      <thead class="bg-slate-50 text-slate-500 text-[11px] uppercase">
+                        <tr>
+                          <th class="px-3 py-1.5 border-b">Поле</th>
+                          <th class="px-3 py-1.5 border-b">Було</th>
+                          <th class="px-3 py-1.5 border-b">Стало</th>
+                        </tr>
+                      </thead>
+                      <tbody class="divide-y divide-slate-100">
+                        {changedEntries.map(([col, ch]) => (
+                          <tr key={col}>
+                            <td class="px-3 py-1.5 font-mono font-semibold">{col}</td>
+                            <td class="px-3 py-1.5 text-rose-600 break-all">{String(ch.old ?? "null")}</td>
+                            <td class="px-3 py-1.5 text-emerald-700 break-all font-medium">{String(ch.new ?? "null")}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                  <button
+                    onClick={() => setExpandedId(isExpanded ? null : ev.id)}
+                    class="text-xs text-blue-600 font-semibold hover:underline"
+                  >
+                    {isExpanded ? "▲ Сховати JSON" : "▼ Повний запис (JSON)"}
+                  </button>
+
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <button
+                      disabled={reviewingId === ev.id}
+                      onClick={() => submitReview(ev.id, "reviewed_ok")}
+                      class="px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100"
+                    >
+                      ✅ Все ОК
+                    </button>
+                    <button
+                      disabled={reviewingId === ev.id}
+                      onClick={() => submitReview(ev.id, "confirmed_fraud")}
+                      class="px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100"
+                    >
+                      🚩 Порушення
+                    </button>
+                  </div>
+                </div>
+
+                {isExpanded && (
+                  <pre class="p-3 bg-slate-900 text-slate-100 rounded-xl text-[11px] overflow-x-auto">
+                    {JSON.stringify(ev.record_snapshot, null, 2)}
+                  </pre>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      );
+    }
+
     function AdminPanel({ initData }) {
       const [subTab, setSubTab] = useState("overview");
       const [metrics, setMetrics] = useState(null);
@@ -1083,6 +1384,7 @@
           <div class="flex overflow-x-auto no-scrollbar gap-1.5 bg-white p-1.5 rounded-2xl shadow-sm border border-slate-200/80">
             {[
               { id: "overview", label: "📊 Огляд" },
+              { id: "antifraud", label: "🚨 Антифрод" },
               { id: "audit", label: "🛡️ Аудит змін" },
               { id: "feedbacks", label: "📥 Звернення" },
               { id: "users", label: "👥 Користувачі" },
@@ -1158,6 +1460,8 @@
               )}
             </div>
           )}
+
+          {subTab === "antifraud" && <AntifraudPanel initData={initData} />}
 
           {subTab === "audit" && <AuditPanel initData={initData} />}
 
