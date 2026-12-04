@@ -407,7 +407,7 @@ ANTIFRAUD_ROOT_TABLES = {"death", "farrowing", "mating", "pregnancy_scan", "wean
 ANTIFRAUD_CASCADE_TABLES = {"sow", "cycle", "local_transfer", "local_transfer_individual", "local_transfer_group", "batch_location"}
 ANTIFRAUD_SENSITIVE_FIELDS = {
     "liveborn", "stillborn", "mummified", "count", "quantity", "weight",
-    "death_type_id", "location_id", "farm_id", "status", "reason", "is_dead",
+    "death_type_id", "location_id", "farm_id", "status", "state", "reason", "is_dead",
 }
 ANTIFRAUD_DATE_FIELDS = ("death_date", "farrowing_date", "weaning_date", "mating_date", "pregnancy_scan_date", "create_date")
 
@@ -445,40 +445,78 @@ def _parse_business_date(snapshot: dict) -> Optional[datetime]:
     return None
 
 
-def _load_root_events_for_sows(sow_ids: set[int], since_dt: datetime, until_dt: datetime) -> dict[int, list[tuple[str, datetime]]]:
-    """Завантажує з основної БД першопричини (farrowing, mating, death, pregnancy_scan, weaning) для виявлення каскадів."""
-    if not sow_ids:
-        return {}
-    sow_list = list(sow_ids)
-    window_start = since_dt - timedelta(minutes=15)
-    window_end = until_dt + timedelta(minutes=15)
-    root_map: dict[int, list[tuple[str, datetime]]] = {}
+def _load_root_events_for_sows(
+    sow_ids: set[int],
+    cycle_ids: set[int],
+    since_dt: datetime,
+    until_dt: datetime,
+) -> tuple[dict[int, list[tuple[str, datetime]]], dict[int, list[tuple[str, datetime]]]]:
+    """Завантажує з основної БД першопричини (farrowing, mating, weaning, pregnancy_scan, death) через sow_id та cycle_id."""
+    if not sow_ids and not cycle_ids:
+        return {}, {}
+    sow_list = list(sow_ids) if sow_ids else [-1]
+    cycle_list = list(cycle_ids) if cycle_ids else [-1]
+    window_start = since_dt - timedelta(minutes=30)
+    window_end = until_dt + timedelta(minutes=30)
+    by_sow: dict[int, list[tuple[str, datetime]]] = {}
+    by_cycle: dict[int, list[tuple[str, datetime]]] = {}
     conn = get_db()
     try:
         with conn.cursor() as cur:
-            for tbl in ("farrowing", "mating", "death", "pregnancy_scan", "weaning"):
+            # Таблиці, що прив'язані до cycle_id (farrowing, mating, weaning, pregnancy_scan)
+            for tbl in ("farrowing", "mating", "weaning", "pregnancy_scan"):
                 try:
                     cur.execute(
                         f"""
-                        SELECT sow_id, COALESCE(update_date, create_date) AS evt_dt
-                        FROM {tbl}
-                        WHERE sow_id = ANY(%s)
-                          AND COALESCE(update_date, create_date) BETWEEN %s AND %s;
+                        SELECT c.sow_id, t.cycle_id, COALESCE(t.update_date, t.create_date) AS evt_dt
+                        FROM {tbl} t
+                        JOIN cycle c ON c.id = t.cycle_id AND c.farm_id = t.farm_id
+                        WHERE (c.sow_id = ANY(%s) OR t.cycle_id = ANY(%s))
+                          AND COALESCE(t.update_date, t.create_date) BETWEEN %s AND %s;
                         """,
-                        (sow_list, window_start, window_end),
+                        (sow_list, cycle_list, window_start, window_end),
                     )
                     for row in cur.fetchall():
                         sid = row.get("sow_id")
+                        cid = row.get("cycle_id")
                         dt = row.get("evt_dt")
-                        if sid is not None and dt is not None:
+                        if dt is not None:
                             if isinstance(dt, datetime) and dt.tzinfo is None:
                                 dt = dt.replace(tzinfo=timezone.utc)
-                            root_map.setdefault(int(sid), []).append((tbl, dt))
+                            if sid is not None:
+                                by_sow.setdefault(int(sid), []).append((tbl, dt))
+                            if cid is not None:
+                                by_cycle.setdefault(int(cid), []).append((tbl, dt))
                 except Exception:
                     conn.rollback()
+
+            # death має прямий sow_id та cycle_id
+            try:
+                cur.execute(
+                    """
+                    SELECT sow_id, cycle_id, COALESCE(update_date, create_date) AS evt_dt
+                    FROM death
+                    WHERE (sow_id = ANY(%s) OR cycle_id = ANY(%s))
+                      AND COALESCE(update_date, create_date) BETWEEN %s AND %s;
+                    """,
+                    (sow_list, cycle_list, window_start, window_end),
+                )
+                for row in cur.fetchall():
+                    sid = row.get("sow_id")
+                    cid = row.get("cycle_id")
+                    dt = row.get("evt_dt")
+                    if dt is not None:
+                        if isinstance(dt, datetime) and dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        if sid is not None:
+                            by_sow.setdefault(int(sid), []).append(("death", dt))
+                        if cid is not None:
+                            by_cycle.setdefault(int(cid), []).append(("death", dt))
+            except Exception:
+                conn.rollback()
     finally:
         conn.close()
-    return root_map
+    return by_sow, by_cycle
 
 
 def compute_antifraud_report(
@@ -547,9 +585,11 @@ def compute_antifraud_report(
             )
             rows = cur.fetchall()
 
-        # Збираємо sow_id та кореневі події з audit_events + основної БД для розпізнавання каскадів
+        # Збираємо sow_id, cycle_id та кореневі події з audit_events + основної БД для розпізнавання каскадів
         sow_ids = set()
+        cycle_ids = set()
         audit_root_by_sow: dict[int, list[tuple[str, str, datetime]]] = {}
+        audit_root_by_cycle: dict[int, list[tuple[str, str, datetime]]] = {}
         audit_root_by_farm_actor: dict[tuple, list[tuple[str, str, datetime]]] = {}
         actor_counts = {}
 
@@ -572,9 +612,15 @@ def compute_antifraud_report(
 
             snap = r.get("record_snapshot") or {}
             sid = snap.get("sow_id") or (snap.get("id") if tbl == "sow" else None)
+            cid = snap.get("cycle_id") or (snap.get("id") if tbl == "cycle" else None)
             if sid is not None:
                 try:
                     sow_ids.add(int(sid))
+                except Exception:
+                    pass
+            if cid is not None:
+                try:
+                    cycle_ids.add(int(cid))
                 except Exception:
                     pass
 
@@ -585,9 +631,14 @@ def compute_antifraud_report(
                         audit_root_by_sow.setdefault(int(sid), []).append((tbl, r["audit_action"], dt))
                     except Exception:
                         pass
+                if cid is not None:
+                    try:
+                        audit_root_by_cycle.setdefault(int(cid), []).append((tbl, r["audit_action"], dt))
+                    except Exception:
+                        pass
                 audit_root_by_farm_actor.setdefault((r.get("farm_id"), act), []).append((tbl, r["audit_action"], dt))
 
-        db_root_by_sow = _load_root_events_for_sows(sow_ids, since_dt, until_dt)
+        db_root_by_sow, db_root_by_cycle = _load_root_events_for_sows(sow_ids, cycle_ids, since_dt, until_dt)
 
         kyiv_tz = timezone(timedelta(hours=2))
         actor_stats = {}
@@ -618,29 +669,49 @@ def compute_antifraud_report(
             is_cascade_from_delete = False
             if tbl in ANTIFRAUD_CASCADE_TABLES and changed_at:
                 sid = snapshot.get("sow_id") or (snapshot.get("id") if tbl == "sow" else None)
+                cid = snapshot.get("cycle_id") or (snapshot.get("id") if tbl == "cycle" else None)
                 if sid is not None:
                     try:
                         sid_int = int(sid)
                         for r_tbl, r_act, r_dt in audit_root_by_sow.get(sid_int, []):
-                            if abs((changed_at - r_dt).total_seconds()) <= 300:
+                            if abs((changed_at - r_dt).total_seconds()) <= 600:
                                 cascade_source = f"{r_tbl} ({r_act})"
                                 if r_act == "DELETED":
                                     is_cascade_from_delete = True
                                 break
                         if not cascade_source:
                             for r_tbl, r_dt in db_root_by_sow.get(sid_int, []):
-                                if abs((changed_at - r_dt).total_seconds()) <= 300:
+                                if abs((changed_at - r_dt).total_seconds()) <= 600:
+                                    cascade_source = f"{r_tbl} (подія в БД)"
+                                    break
+                    except Exception:
+                        pass
+                if not cascade_source and cid is not None:
+                    try:
+                        cid_int = int(cid)
+                        for r_tbl, r_act, r_dt in audit_root_by_cycle.get(cid_int, []):
+                            if abs((changed_at - r_dt).total_seconds()) <= 600:
+                                cascade_source = f"{r_tbl} ({r_act})"
+                                if r_act == "DELETED":
+                                    is_cascade_from_delete = True
+                                break
+                        if not cascade_source:
+                            for r_tbl, r_dt in db_root_by_cycle.get(cid_int, []):
+                                if abs((changed_at - r_dt).total_seconds()) <= 600:
                                     cascade_source = f"{r_tbl} (подія в БД)"
                                     break
                     except Exception:
                         pass
                 if not cascade_source:
                     for r_tbl, r_act, r_dt in audit_root_by_farm_actor.get((r.get("farm_id"), actor), []):
-                        if abs((changed_at - r_dt).total_seconds()) <= 120:
+                        if abs((changed_at - r_dt).total_seconds()) <= 180:
                             cascade_source = f"{r_tbl} ({r_act})"
                             if r_act == "DELETED":
                                 is_cascade_from_delete = True
                             break
+                # Статус свиноматки (sow.state) у CloudFarms неможливо змінити вручну — це завжди наслідок події (відлучки, опоросу, осіменіння, смерті)
+                if not cascade_source and tbl == "sow" and action == "UPDATED" and "state" in changed_fields:
+                    cascade_source = "подія життєвого циклу (зміна state)"
 
             # Нормальний каскад (від створення/оновлення опоросу, осіменіння, смерті, сканування) не є шахрайством
             if cascade_source and not is_cascade_from_delete:
