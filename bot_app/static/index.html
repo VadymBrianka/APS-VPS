@@ -372,6 +372,574 @@
       );
     }
 
+    function UserCreateFeedbackPanel({ initData, onCreated }) {
+      const [fbType, setFbType] = useState("complaint");
+      const [text, setText] = useState("");
+      const [submitting, setSubmitting] = useState(false);
+      const [msg, setMsg] = useState(null);
+
+      const handleSubmit = async (e) => {
+        e.preventDefault();
+        if (!text.trim()) return;
+        setSubmitting(true);
+        setMsg(null);
+        try {
+          const res = await fetch("/api/feedbacks", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Telegram-Init-Data": initData,
+            },
+            body: JSON.stringify({ feedback_type: fbType, text_content: text.trim() }),
+          });
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err.detail || `HTTP ${res.status}`);
+          }
+          const data = await res.json();
+          setText("");
+          setMsg({ type: "ok", text: `Звернення #${data.id} успішно надіслано!` });
+          if (onCreated) onCreated();
+        } catch (err) {
+          setMsg({ type: "err", text: err.message || "Помилка відправки" });
+        } finally {
+          setSubmitting(false);
+        }
+      };
+
+      if (!initData) {
+        return (
+          <div class="bg-white rounded-xl p-6 text-center text-sm text-amber-700 border border-amber-200">
+            Відкрийте Mini App через кнопку в Telegram-боті, щоб подавати звернення.
+          </div>
+        );
+      }
+
+      return (
+        <form onSubmit={handleSubmit} class="bg-white rounded-xl p-4 shadow-sm border border-slate-200 space-y-4">
+          <div>
+            <label class="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2">Тип звернення</label>
+            <div class="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setFbType("complaint")}
+                class={`px-3 py-2 text-xs font-medium rounded-lg border transition-all ${
+                  fbType === "complaint" ? "bg-rose-600 text-white border-rose-600" : "bg-slate-50 text-slate-700 border-slate-300"
+                }`}
+              >
+                ⚠️ Скарга
+              </button>
+              <button
+                type="button"
+                onClick={() => setFbType("suggestion")}
+                class={`px-3 py-2 text-xs font-medium rounded-lg border transition-all ${
+                  fbType === "suggestion" ? "bg-blue-600 text-white border-blue-600" : "bg-slate-50 text-slate-700 border-slate-300"
+                }`}
+              >
+                💡 Пропозиція / Зауваження
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label class="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2">Текст повідомлення</label>
+            <textarea
+              rows="5"
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              placeholder="Опишіть проблему, скаргу або пропозицію..."
+              class="w-full p-3 text-sm rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+              required
+            />
+          </div>
+
+          {msg && (
+            <div class={`p-3 rounded-lg text-xs font-medium ${msg.type === "ok" ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}>
+              {msg.text}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={submitting || !text.trim()}
+            class="w-full py-2.5 px-4 text-xs font-semibold rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+          >
+            {submitting ? "Відправка..." : "📩 Надіслати звернення"}
+          </button>
+        </form>
+      );
+    }
+
+    const FB_STATUS_LABEL = {
+      new: { text: "Нове", cls: "bg-blue-100 text-blue-700" },
+      in_progress: { text: "В роботі", cls: "bg-amber-100 text-amber-800" },
+      resolved: { text: "Вирішено", cls: "bg-emerald-100 text-emerald-700" },
+    };
+
+    function UserMyFeedbacksPanel({ initData }) {
+      const [filterType, setFilterType] = useState("all");
+      const [items, setItems] = useState([]);
+      const [selectedId, setSelectedId] = useState(null);
+      const [detail, setDetail] = useState(null);
+      const [appendText, setAppendText] = useState("");
+      const [loading, setLoading] = useState(false);
+
+      const authHeaders = { "X-Telegram-Init-Data": initData };
+
+      const loadList = () => {
+        if (!initData) return;
+        setLoading(true);
+        fetchJson(`/api/feedbacks/my?filter_type=${filterType}`, undefined, authHeaders)
+          .then(d => setItems(d.items || []))
+          .finally(() => setLoading(false));
+      };
+
+      const loadDetail = (id) => {
+        setSelectedId(id);
+        fetchJson(`/api/feedbacks/my/${id}`, undefined, authHeaders)
+          .then(d => setDetail(d));
+      };
+
+      useEffect(() => {
+        loadList();
+        setSelectedId(null);
+        setDetail(null);
+      }, [filterType, initData]);
+
+      const handleAppend = async (e) => {
+        e.preventDefault();
+        if (!appendText.trim() || !selectedId) return;
+        const res = await fetch(`/api/feedbacks/my/${selectedId}/messages`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders },
+          body: JSON.stringify({ text: appendText.trim() }),
+        });
+        if (res.ok) {
+          setAppendText("");
+          loadDetail(selectedId);
+        }
+      };
+
+      if (!initData) {
+        return (
+          <div class="bg-white rounded-xl p-6 text-center text-sm text-amber-700 border border-amber-200">
+            Відкрийте Mini App через кнопку в Telegram-боті, щоб переглядати свої звернення.
+          </div>
+        );
+      }
+
+      if (selectedId && detail) {
+        const fb = detail.feedback;
+        const st = FB_STATUS_LABEL[fb.status] || { text: fb.status, cls: "bg-slate-100 text-slate-700" };
+        return (
+          <div class="bg-white rounded-xl p-4 shadow-sm border border-slate-200 space-y-3">
+            <div class="flex items-center justify-between">
+              <button onClick={() => { setSelectedId(null); setDetail(null); }} class="text-xs text-blue-600 font-semibold">
+                ⬅️ Назад до списку
+              </button>
+              <span class={`px-2 py-0.5 text-[11px] font-bold rounded-full ${st.cls}`}>{st.text}</span>
+            </div>
+            <div class="text-sm font-bold text-slate-800">
+              Звернення #{fb.id} ({fb.feedback_type === "complaint" ? "⚠️ Скарга" : "💡 Пропозиція"})
+            </div>
+            <div class="space-y-2 max-h-80 overflow-y-auto border-t border-b border-slate-100 py-3">
+              {(detail.messages || []).map(m => (
+                <div key={m.id} class={`p-2.5 rounded-lg text-xs ${m.sender_role === "admin" ? "bg-blue-50 border border-blue-200" : "bg-slate-50 border border-slate-200"}`}>
+                  <div class="font-semibold text-slate-600 mb-1">
+                    {m.sender_role === "admin" ? "👑 Адміністратор" : "👤 Ви"} • {(m.created_at || "").slice(0, 16).replace("T", " ")}
+                  </div>
+                  <div class="text-slate-800 whitespace-pre-wrap">{m.text_content}</div>
+                </div>
+              ))}
+            </div>
+            <form onSubmit={handleAppend} class="flex gap-2">
+              <input
+                type="text"
+                value={appendText}
+                onChange={(e) => setAppendText(e.target.value)}
+                placeholder="Доповнити звернення..."
+                class="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-300"
+              />
+              <button type="submit" class="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 text-white">
+                Надіслати
+              </button>
+            </form>
+          </div>
+        );
+      }
+
+      return (
+        <div class="space-y-3">
+          <div class="flex gap-2 bg-white p-2 rounded-xl border border-slate-200">
+            {[{ id: "all", label: "Усі" }, { id: "in_progress", label: "В роботі" }, { id: "resolved", label: "Вирішені" }].map(f => (
+              <button
+                key={f.id}
+                onClick={() => setFilterType(f.id)}
+                class={`flex-1 py-1.5 text-xs font-medium rounded-lg ${filterType === f.id ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700"}`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+
+          {loading && <div class="p-6 text-center text-xs text-slate-500">Завантаження...</div>}
+          {!loading && items.length === 0 && (
+            <div class="bg-white rounded-xl p-6 text-center text-xs text-slate-500 border border-slate-200">
+              Звернень поки немає.
+            </div>
+          )}
+
+          {items.map(fb => {
+            const st = FB_STATUS_LABEL[fb.status] || { text: fb.status, cls: "bg-slate-100 text-slate-700" };
+            return (
+              <button
+                key={fb.id}
+                onClick={() => loadDetail(fb.id)}
+                class="w-full text-left bg-white rounded-xl p-3.5 shadow-sm border border-slate-200 hover:border-blue-400 transition-all space-y-1"
+              >
+                <div class="flex items-center justify-between">
+                  <span class="text-xs font-bold text-slate-800">
+                    #{fb.id} • {fb.feedback_type === "complaint" ? "⚠️ Скарга" : "💡 Пропозиція"}
+                  </span>
+                  <span class={`px-2 py-0.5 text-[11px] font-bold rounded-full ${st.cls}`}>{st.text}</span>
+                </div>
+                <div class="text-xs text-slate-600 truncate">{fb.text_content || "(медіа)"}</div>
+                <div class="text-[11px] text-slate-400">{(fb.created_at || "").slice(0, 16).replace("T", " ")}</div>
+              </button>
+            );
+          })}
+        </div>
+      );
+    }
+
+    function AdminPanel({ initData }) {
+      const [subTab, setSubTab] = useState("overview");
+      const [metrics, setMetrics] = useState(null);
+      const [users, setUsers] = useState([]);
+      const [usersTotal, setUsersTotal] = useState(0);
+      const [usersOffset, setUsersOffset] = useState(0);
+
+      const [fbFilter, setFbFilter] = useState("all");
+      const [fbItems, setFbItems] = useState([]);
+      const [fbSelected, setFbSelected] = useState(null);
+      const [fbReply, setFbReply] = useState("");
+      const [fbNote, setFbNote] = useState("");
+
+      const [bcTarget, setBcTarget] = useState("all");
+      const [bcText, setBcText] = useState("");
+      const [bcStatus, setBcStatus] = useState(null);
+      const [bcSending, setBcSending] = useState(false);
+
+      const authHeaders = { "X-Telegram-Init-Data": initData };
+
+      const loadMetrics = () => {
+        fetchJson("/api/admin/metrics", undefined, authHeaders).then(setMetrics).catch(() => {});
+      };
+
+      const loadUsers = (off = usersOffset) => {
+        fetchJson(`/api/admin/users?limit=15&offset=${off}`, undefined, authHeaders)
+          .then(d => { setUsers(d.items || []); setUsersTotal(d.total || 0); });
+      };
+
+      const loadFeedbacks = (flt = fbFilter) => {
+        fetchJson(`/api/admin/feedbacks?filter_type=${flt}&limit=30`, undefined, authHeaders)
+          .then(d => setFbItems(d.items || []));
+      };
+
+      const loadFeedbackDetail = (id) => {
+        fetchJson(`/api/admin/feedbacks/${id}`, undefined, authHeaders)
+          .then(d => setFbSelected(d));
+      };
+
+      useEffect(() => {
+        if (subTab === "overview") loadMetrics();
+        if (subTab === "users") loadUsers(usersOffset);
+        if (subTab === "feedbacks") { loadFeedbacks(fbFilter); setFbSelected(null); }
+      }, [subTab, usersOffset, fbFilter]);
+
+      const toggleRole = async (u) => {
+        const nextRole = u.role === "admin" ? "viewer" : "admin";
+        const res = await fetch(`/api/admin/users/${u.telegram_id}/role`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders },
+          body: JSON.stringify({ role: nextRole }),
+        });
+        if (res.ok) loadUsers(usersOffset);
+      };
+
+      const setFbStatus = async (fbId, status) => {
+        const res = await fetch(`/api/admin/feedbacks/${fbId}/status`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders },
+          body: JSON.stringify({ status }),
+        });
+        if (res.ok) loadFeedbackDetail(fbId);
+      };
+
+      const sendFbReply = async (e) => {
+        e.preventDefault();
+        if (!fbReply.trim() || !fbSelected) return;
+        const res = await fetch(`/api/admin/feedbacks/${fbSelected.feedback.id}/reply`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders },
+          body: JSON.stringify({ text: fbReply.trim() }),
+        });
+        if (res.ok) {
+          setFbReply("");
+          loadFeedbackDetail(fbSelected.feedback.id);
+        }
+      };
+
+      const sendFbNote = async (e) => {
+        e.preventDefault();
+        if (!fbNote.trim() || !fbSelected) return;
+        const res = await fetch(`/api/admin/feedbacks/${fbSelected.feedback.id}/note`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders },
+          body: JSON.stringify({ text: fbNote.trim() }),
+        });
+        if (res.ok) {
+          setFbNote("");
+          loadFeedbackDetail(fbSelected.feedback.id);
+        }
+      };
+
+      const sendBroadcast = async (e) => {
+        e.preventDefault();
+        if (!bcText.trim()) return;
+        setBcSending(true);
+        setBcStatus(null);
+        try {
+          const res = await fetch("/api/admin/broadcast", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...authHeaders },
+            body: JSON.stringify({ target: bcTarget, text: bcText.trim() }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || "Помилка розсилки");
+          setBcText("");
+          setBcStatus(`✅ Надіслано: ${data.sent} з ${data.total} (заблокували бота: ${data.blocked})`);
+        } catch (err) {
+          setBcStatus(`❌ ${err.message}`);
+        } finally {
+          setBcSending(false);
+        }
+      };
+
+      return (
+        <div class="space-y-4">
+          <div class="flex flex-wrap gap-1.5 bg-white p-1.5 rounded-xl shadow-sm border border-slate-200">
+            {[
+              { id: "overview", label: "📊 Огляд" },
+              { id: "audit", label: "🛡️ Аудит змін" },
+              { id: "feedbacks", label: "📥 Звернення" },
+              { id: "users", label: "👥 Користувачі" },
+              { id: "broadcast", label: "📢 Розсилка" },
+            ].map(t => (
+              <button
+                key={t.id}
+                onClick={() => setSubTab(t.id)}
+                class={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${
+                  subTab === t.id ? "bg-slate-800 text-white" : "text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          {subTab === "overview" && metrics && (
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {[
+                { label: "Всього користувачів", val: metrics.total_users },
+                { label: "Адміністраторів", val: metrics.admins_count },
+                { label: "Активних за 24г", val: metrics.active_today },
+                { label: "Активних одержувачів", val: metrics.active_recipients },
+                { label: "Згенеровано звітів", val: metrics.total_reports },
+                { label: "Всього дій", val: metrics.total_interactions },
+                { label: "Всього звернень", val: metrics.total_feedbacks },
+                { label: "Нових звернень", val: metrics.new_feedbacks },
+              ].map(m => (
+                <div key={m.label} class="bg-white rounded-xl p-3 shadow-sm border border-slate-200">
+                  <div class="text-[11px] text-slate-500">{m.label}</div>
+                  <div class="text-lg font-bold text-slate-900">{m.val ?? 0}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {subTab === "audit" && <AuditPanel initData={initData} />}
+
+          {subTab === "feedbacks" && (
+            fbSelected ? (
+              <div class="bg-white rounded-xl p-4 shadow-sm border border-slate-200 space-y-3">
+                <div class="flex items-center justify-between">
+                  <button onClick={() => { setFbSelected(null); loadFeedbacks(fbFilter); }} class="text-xs text-blue-600 font-semibold">
+                    ⬅️ До списку звернень
+                  </button>
+                  <div class="flex gap-1">
+                    {["new", "in_progress", "resolved"].map(st => (
+                      <button
+                        key={st}
+                        onClick={() => setFbStatus(fbSelected.feedback.id, st)}
+                        class={`px-2 py-1 text-[11px] font-semibold rounded ${
+                          fbSelected.feedback.status === st ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700"
+                        }`}
+                      >
+                        {FB_STATUS_LABEL[st]?.text || st}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div class="text-xs text-slate-700 space-y-1">
+                  <div class="font-bold text-sm">
+                    #{fbSelected.feedback.id} • {fbSelected.feedback.feedback_type === "complaint" ? "⚠️ Скарга" : "💡 Пропозиція"}
+                  </div>
+                  <div>
+                    👤 {fbSelected.feedback.first_name || ""} {fbSelected.feedback.username ? `(@${fbSelected.feedback.username})` : ""} (ID: {fbSelected.feedback.telegram_id})
+                  </div>
+                </div>
+
+                <div class="space-y-2 max-h-64 overflow-y-auto border-t border-b border-slate-100 py-2">
+                  {(fbSelected.messages || []).map(m => (
+                    <div key={m.id} class={`p-2 rounded-lg text-xs ${m.sender_role === "admin" ? "bg-blue-50" : "bg-slate-50"}`}>
+                      <div class="font-semibold text-slate-500">{m.sender_role === "admin" ? "👑 Адмін" : "👤 Користувач"} • {(m.created_at || "").slice(0, 16).replace("T", " ")}</div>
+                      <div class="whitespace-pre-wrap text-slate-800">{m.text_content}</div>
+                    </div>
+                  ))}
+                </div>
+
+                <form onSubmit={sendFbReply} class="flex gap-2">
+                  <input
+                    type="text"
+                    value={fbReply}
+                    onChange={(e) => setFbReply(e.target.value)}
+                    placeholder="Відповісти користувачу в Telegram..."
+                    class="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-300"
+                  />
+                  <button type="submit" class="px-3 py-2 text-xs font-semibold rounded-lg bg-blue-600 text-white">Відповісти</button>
+                </form>
+
+                <div class="pt-2 border-t border-slate-100 space-y-2">
+                  <div class="text-xs font-semibold text-slate-500">Внутрішні нотатки:</div>
+                  {(fbSelected.notes || []).map(n => (
+                    <div key={n.id} class="p-2 rounded bg-amber-50 text-xs text-amber-900">
+                      {n.note_text} <span class="text-[10px] text-amber-700">({(n.created_at || "").slice(0, 16).replace("T", " ")})</span>
+                    </div>
+                  ))}
+                  <form onSubmit={sendFbNote} class="flex gap-2">
+                    <input
+                      type="text"
+                      value={fbNote}
+                      onChange={(e) => setFbNote(e.target.value)}
+                      placeholder="Додати внутрішню нотатку..."
+                      class="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-300"
+                    />
+                    <button type="submit" class="px-3 py-2 text-xs font-semibold rounded-lg bg-amber-600 text-white">Нотатка</button>
+                  </form>
+                </div>
+              </div>
+            ) : (
+              <div class="space-y-3">
+                <div class="flex flex-wrap gap-1.5 bg-white p-2 rounded-xl border border-slate-200">
+                  {[
+                    { id: "all", label: "Всі" },
+                    { id: "new", label: "Нові" },
+                    { id: "in_progress", label: "В роботі" },
+                    { id: "my_in_progress", label: "Мої в роботі" },
+                  ].map(f => (
+                    <button
+                      key={f.id}
+                      onClick={() => setFbFilter(f.id)}
+                      class={`px-3 py-1.5 text-xs font-medium rounded-lg ${fbFilter === f.id ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700"}`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+                {fbItems.map(fb => {
+                  const st = FB_STATUS_LABEL[fb.status] || { text: fb.status, cls: "bg-slate-100 text-slate-700" };
+                  return (
+                    <button
+                      key={fb.id}
+                      onClick={() => loadFeedbackDetail(fb.id)}
+                      class="w-full text-left bg-white rounded-xl p-3.5 shadow-sm border border-slate-200 hover:border-blue-400 space-y-1"
+                    >
+                      <div class="flex items-center justify-between">
+                        <span class="text-xs font-bold text-slate-800">
+                          #{fb.id} • {fb.first_name || fb.telegram_id} ({fb.feedback_type === "complaint" ? "Скарга" : "Пропозиція"})
+                        </span>
+                        <span class={`px-2 py-0.5 text-[11px] font-bold rounded-full ${st.cls}`}>{st.text}</span>
+                      </div>
+                      <div class="text-xs text-slate-600 truncate">{fb.text_content || "(медіа)"}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            )
+          )}
+
+          {subTab === "users" && (
+            <div class="bg-white rounded-xl p-4 shadow-sm border border-slate-200 space-y-3">
+              <div class="space-y-2">
+                {users.map(u => (
+                  <div key={u.telegram_id} class="flex items-center justify-between p-2.5 rounded-lg border border-slate-200 text-xs">
+                    <div>
+                      <div class="font-bold text-slate-800">
+                        {u.role === "admin" ? "👑" : "👤"} {u.first_name} {u.username ? `(@${u.username})` : ""}
+                      </div>
+                      <div class="text-slate-500">ID: {u.telegram_id} • Звітів: {u.reports_generated_count}</div>
+                    </div>
+                    <button
+                      onClick={() => toggleRole(u)}
+                      class={`px-3 py-1.5 rounded-lg font-semibold ${
+                        u.role === "admin" ? "bg-rose-100 text-rose-700" : "bg-blue-100 text-blue-700"
+                      }`}
+                    >
+                      {u.role === "admin" ? "Зробити Viewer" : "Зробити Admin"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <div class="flex justify-between items-center pt-2 text-xs">
+                <button disabled={usersOffset === 0} onClick={() => setUsersOffset(Math.max(0, usersOffset - 15))} class="px-3 py-1.5 border rounded-lg disabled:opacity-40">⬅️ Назад</button>
+                <span>Всього: {usersTotal}</span>
+                <button disabled={usersOffset + 15 >= usersTotal} onClick={() => setUsersOffset(usersOffset + 15)} class="px-3 py-1.5 border rounded-lg disabled:opacity-40">Далі ➡️</button>
+              </div>
+            </div>
+          )}
+
+          {subTab === "broadcast" && (
+            <form onSubmit={sendBroadcast} class="bg-white rounded-xl p-4 shadow-sm border border-slate-200 space-y-3">
+              <div>
+                <label class="block text-xs font-semibold text-slate-500 uppercase mb-1">Аудиторія</label>
+                <select value={bcTarget} onChange={(e) => setBcTarget(e.target.value)} class="w-full px-3 py-2 text-xs rounded-lg border border-slate-300">
+                  <option value="all">🌐 Всім користувачам</option>
+                  {FARMS.map(f => <option key={f.id} value={String(f.id)}>🏢 Тільки {f.name}</option>)}
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-500 uppercase mb-1">Текст розсилки</label>
+                <textarea
+                  rows="5"
+                  value={bcText}
+                  onChange={(e) => setBcText(e.target.value)}
+                  placeholder="Введіть повідомлення для розсилки в Telegram..."
+                  class="w-full p-3 text-sm rounded-lg border border-slate-300"
+                  required
+                />
+              </div>
+              {bcStatus && <div class="p-3 rounded-lg bg-slate-50 text-xs font-medium">{bcStatus}</div>}
+              <button type="submit" disabled={bcSending || !bcText.trim()} class="w-full py-2.5 text-xs font-semibold rounded-lg bg-blue-600 text-white disabled:opacity-50">
+                {bcSending ? "Надсилання..." : "🚀 Надіслати розсилку"}
+              </button>
+            </form>
+          )}
+        </div>
+      );
+    }
+
     function App() {
       const initData = tg?.initData || "";
       const [activeTab, setActiveTab] = useState("reports");
@@ -457,29 +1025,49 @@
 
       return (
         <div class="max-w-6xl mx-auto space-y-4">
-          {isAdmin && (
-            <div class="flex gap-2 bg-white p-1.5 rounded-xl shadow-sm border border-slate-200">
+          <div class="flex flex-wrap gap-1.5 bg-white p-1.5 rounded-xl shadow-sm border border-slate-200">
+            <button
+              onClick={() => setActiveTab("reports")}
+              class={`flex-1 min-w-[120px] py-2 px-3 text-xs font-semibold rounded-lg transition-all ${
+                activeTab === "reports" ? "bg-blue-600 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              📊 Звіт по опоросах
+            </button>
+            <button
+              onClick={() => setActiveTab("new_feedback")}
+              class={`flex-1 min-w-[120px] py-2 px-3 text-xs font-semibold rounded-lg transition-all ${
+                activeTab === "new_feedback" ? "bg-blue-600 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              📩 Подати звернення
+            </button>
+            <button
+              onClick={() => setActiveTab("my_feedbacks")}
+              class={`flex-1 min-w-[120px] py-2 px-3 text-xs font-semibold rounded-lg transition-all ${
+                activeTab === "my_feedbacks" ? "bg-blue-600 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              📁 Мої звернення
+            </button>
+            {isAdmin && (
               <button
-                onClick={() => setActiveTab("reports")}
-                class={`flex-1 py-2 px-3 text-xs font-semibold rounded-lg transition-all ${
-                  activeTab === "reports" ? "bg-blue-600 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
+                onClick={() => setActiveTab("admin")}
+                class={`flex-1 min-w-[120px] py-2 px-3 text-xs font-semibold rounded-lg transition-all ${
+                  activeTab === "admin" ? "bg-slate-800 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
                 }`}
               >
-                📊 Звіт по опоросах
+                🔐 Адмін-панель
               </button>
-              <button
-                onClick={() => setActiveTab("audit")}
-                class={`flex-1 py-2 px-3 text-xs font-semibold rounded-lg transition-all ${
-                  activeTab === "audit" ? "bg-blue-600 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
-                }`}
-              >
-                🛡️ Аудит змін (Адмін)
-              </button>
-            </div>
-          )}
+            )}
+          </div>
 
-          {activeTab === "audit" && isAdmin ? (
-            <AuditPanel initData={initData} />
+          {activeTab === "new_feedback" ? (
+            <UserCreateFeedbackPanel initData={initData} onCreated={() => {}} />
+          ) : activeTab === "my_feedbacks" ? (
+            <UserMyFeedbacksPanel initData={initData} />
+          ) : activeTab === "admin" && isAdmin ? (
+            <AdminPanel initData={initData} />
           ) : (
           <>
           {/* Вибір ферми */}
@@ -566,6 +1154,16 @@
           {/* Таблиця звітів */}
           {!loading && reportData.length > 0 && (
             <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+              <div class="p-3 border-b border-slate-200 flex justify-end">
+                <a
+                  href={`/api/report/image?farm_id=${farmId}&location_id=${selectedDept}&include_babyroom=${includeBabyroom}&include_sows=${includeSows}`}
+                  target="_blank"
+                  download={`report_${farmId}_${selectedDept}.png`}
+                  class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-white hover:bg-slate-700"
+                >
+                  🖼️ Завантажити PNG
+                </a>
+              </div>
               <div class="overflow-x-auto">
                 <table class="report-table w-full text-xs text-center border-collapse text-slate-700">
                   <thead>

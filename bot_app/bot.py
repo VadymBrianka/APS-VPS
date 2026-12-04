@@ -18,6 +18,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel
 import uvicorn
 
 from aiogram import Bot, Dispatcher, types, F
@@ -298,14 +299,52 @@ def is_telegram_user_admin(telegram_id: int) -> bool:
         conn.close()
 
 
-def require_admin_from_request(request: Request) -> dict:
+def require_user_from_request(request: Request) -> dict:
     init_data = request.headers.get("X-Telegram-Init-Data") or request.query_params.get("init_data") or ""
     tg_user = verify_telegram_init_data(init_data)
     if not tg_user or not tg_user.get("id"):
         raise HTTPException(status_code=401, detail="Необхідна авторизація через Telegram Mini App")
+    return tg_user
+
+
+def require_admin_from_request(request: Request) -> dict:
+    tg_user = require_user_from_request(request)
     if not is_telegram_user_admin(int(tg_user["id"])):
         raise HTTPException(status_code=403, detail="Доступ лише для адміністраторів")
     return tg_user
+
+
+def _serialize_rows(rows: list[dict]) -> list[dict]:
+    out = []
+    for r in rows:
+        item = dict(r)
+        for k, v in item.items():
+            if isinstance(v, (datetime, date)):
+                item[k] = v.isoformat()
+        out.append(item)
+    return out
+
+
+class FeedbackCreateBody(BaseModel):
+    feedback_type: str
+    text_content: str
+
+
+class TextMessageBody(BaseModel):
+    text: str
+
+
+class RoleUpdateBody(BaseModel):
+    role: str
+
+
+class FeedbackStatusBody(BaseModel):
+    status: str
+
+
+class BroadcastBody(BaseModel):
+    target: str
+    text: str
 
 def ensure_bot_user_table():
     conn = get_db(use_unpooled=True)
@@ -1400,6 +1439,215 @@ def api_audit_export(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@app.get("/api/report/image")
+def api_report_image(
+    farm_id: FarmEnum = Query(...),
+    location_id: int = Query(...),
+    include_babyroom: bool = Query(True),
+    include_sows: bool = Query(True),
+):
+    data, show_br, show_sows = calculate_batches_by_location(
+        farm_id.value,
+        location_id,
+        include_babyroom=include_babyroom,
+        include_sows=include_sows,
+    )
+    if not data:
+        raise HTTPException(status_code=404, detail="Даних для звіту не знайдено")
+    img_buf = render_table_image(data, show_br, show_sows)
+    return StreamingResponse(
+        img_buf,
+        media_type="image/png",
+        headers={"Content-Disposition": f'attachment; filename="report_{farm_id.value}_{location_id}.png"'},
+    )
+
+
+@app.get("/api/feedbacks/my")
+def api_my_feedbacks(request: Request, filter_type: str = Query("all")):
+    tg_user = require_user_from_request(request)
+    rows = get_user_feedbacks(int(tg_user["id"]), filter_type=filter_type)
+    return {"items": _serialize_rows(rows)}
+
+
+@app.post("/api/feedbacks")
+async def api_create_feedback(request: Request, body: FeedbackCreateBody):
+    tg_user = require_user_from_request(request)
+    text = (body.text_content or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Текст звернення не може бути порожнім")
+    fb_type = body.feedback_type if body.feedback_type in ("complaint", "suggestion") else "suggestion"
+    user_id = int(tg_user["id"])
+    fb_id = await asyncio.to_thread(save_feedback, user_id, fb_type, "text", text)
+
+    type_label = "⚠️ Скарга" if fb_type == "complaint" else "💡 Пропозиція / Зауваження"
+    uname = f"@{tg_user.get('username')}" if tg_user.get("username") else str(user_id)
+    notify_text = (
+        f"🆕 <b>Нове звернення #{fb_id} (Mini App)</b>\n"
+        f"📌 <b>Тип:</b> {type_label}\n"
+        f"👤 <b>Від:</b> {html.escape(tg_user.get('first_name') or '')} ({html.escape(uname)})\n\n"
+        f"{html.escape(text)}"
+    )
+    admin_ids = await asyncio.to_thread(get_all_admin_ids)
+    for aid in admin_ids:
+        try:
+            await bot.send_message(aid, notify_text, parse_mode="HTML")
+        except Exception:
+            pass
+    return {"status": "ok", "id": fb_id}
+
+
+@app.get("/api/feedbacks/my/{fb_id}")
+def api_my_feedback_detail(request: Request, fb_id: int):
+    tg_user = require_user_from_request(request)
+    fb = get_feedback_by_id(fb_id)
+    if not fb or int(fb["telegram_id"]) != int(tg_user["id"]):
+        raise HTTPException(status_code=404, detail="Звернення не знайдено")
+    msgs = get_feedback_messages(fb_id)
+    return {"feedback": _serialize_rows([fb])[0], "messages": _serialize_rows(msgs)}
+
+
+@app.post("/api/feedbacks/my/{fb_id}/messages")
+async def api_my_feedback_append(request: Request, fb_id: int, body: TextMessageBody):
+    tg_user = require_user_from_request(request)
+    user_id = int(tg_user["id"])
+    fb = await asyncio.to_thread(get_feedback_by_id, fb_id)
+    if not fb or int(fb["telegram_id"]) != user_id:
+        raise HTTPException(status_code=404, detail="Звернення не знайдено")
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Повідомлення не може бути порожнім")
+    await asyncio.to_thread(add_feedback_message, fb_id, user_id, "user", "text", text)
+    admin_ids = await asyncio.to_thread(get_all_admin_ids)
+    for aid in admin_ids:
+        try:
+            await bot.send_message(
+                aid,
+                f"💬 <b>Нове доповнення до звернення #{fb_id} (Mini App)</b>\n\n{html.escape(text)}",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+    return {"status": "ok"}
+
+
+@app.get("/api/admin/metrics")
+def api_admin_metrics(request: Request):
+    require_admin_from_request(request)
+    return get_admin_metrics()
+
+
+@app.get("/api/admin/users")
+def api_admin_users(request: Request, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0)):
+    require_admin_from_request(request)
+    users = get_recent_users(limit=limit, offset=offset)
+    metrics = get_admin_metrics()
+    return {"items": _serialize_rows(users), "total": metrics.get("total_users", len(users))}
+
+
+@app.post("/api/admin/users/{target_id}/role")
+def api_admin_set_user_role(request: Request, target_id: int, body: RoleUpdateBody):
+    admin_user = require_admin_from_request(request)
+    if body.role not in ("admin", "viewer"):
+        raise HTTPException(status_code=400, detail="Некоректна роль")
+    if int(admin_user["id"]) == target_id and body.role != "admin":
+        raise HTTPException(status_code=400, detail="Не можна понизити власну роль")
+    update_user_role(target_id, body.role)
+    return {"status": "ok"}
+
+
+@app.get("/api/admin/feedbacks")
+def api_admin_feedbacks(
+    request: Request,
+    filter_type: str = Query("all"),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
+    admin_user = require_admin_from_request(request)
+    rows = get_feedbacks(filter_type=filter_type, admin_id=int(admin_user["id"]), limit=limit, offset=offset)
+    return {"items": _serialize_rows(rows)}
+
+
+@app.get("/api/admin/feedbacks/{fb_id}")
+def api_admin_feedback_detail(request: Request, fb_id: int):
+    require_admin_from_request(request)
+    fb = get_feedback_by_id(fb_id)
+    if not fb:
+        raise HTTPException(status_code=404, detail="Звернення не знайдено")
+    msgs = get_feedback_messages(fb_id)
+    notes = get_feedback_internal_notes(fb_id)
+    return {
+        "feedback": _serialize_rows([fb])[0],
+        "messages": _serialize_rows(msgs),
+        "notes": _serialize_rows(notes),
+    }
+
+
+@app.post("/api/admin/feedbacks/{fb_id}/status")
+async def api_admin_feedback_status(request: Request, fb_id: int, body: FeedbackStatusBody):
+    admin_user = require_admin_from_request(request)
+    if body.status not in ("new", "in_progress", "resolved"):
+        raise HTTPException(status_code=400, detail="Некоректний статус")
+    await asyncio.to_thread(update_feedback_status, fb_id, body.status, int(admin_user["id"]))
+    return {"status": "ok"}
+
+
+@app.post("/api/admin/feedbacks/{fb_id}/reply")
+async def api_admin_feedback_reply(request: Request, fb_id: int, body: TextMessageBody):
+    admin_user = require_admin_from_request(request)
+    fb = await asyncio.to_thread(get_feedback_by_id, fb_id)
+    if not fb:
+        raise HTTPException(status_code=404, detail="Звернення не знайдено")
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Відповідь не може бути порожньою")
+    await asyncio.to_thread(add_feedback_message, fb_id, int(admin_user["id"]), "admin", "text", text)
+    if fb.get("status") == "new":
+        await asyncio.to_thread(update_feedback_status, fb_id, "in_progress", int(admin_user["id"]))
+    try:
+        await bot.send_message(
+            int(fb["telegram_id"]),
+            f"📩 <b>Відповідь адміністратора на звернення #{fb_id}:</b>\n\n{html.escape(text)}",
+            parse_mode="HTML",
+        )
+    except TelegramForbiddenError:
+        await asyncio.to_thread(mark_bot_blocked, int(fb["telegram_id"]))
+    except Exception:
+        pass
+    return {"status": "ok"}
+
+
+@app.post("/api/admin/feedbacks/{fb_id}/note")
+async def api_admin_feedback_note(request: Request, fb_id: int, body: TextMessageBody):
+    admin_user = require_admin_from_request(request)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Нотатка не може бути порожньою")
+    await asyncio.to_thread(add_internal_note, fb_id, int(admin_user["id"]), text)
+    return {"status": "ok"}
+
+
+@app.post("/api/admin/broadcast")
+async def api_admin_broadcast(request: Request, body: BroadcastBody):
+    require_admin_from_request(request)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Текст розсилки не може бути порожнім")
+    farm_id = None if body.target == "all" else int(body.target)
+    recipients = await asyncio.to_thread(get_broadcast_recipients, farm_id)
+    sent = 0
+    blocked = 0
+    for uid in recipients:
+        try:
+            await bot.send_message(uid, f"📢 <b>Повідомлення від адміністрації:</b>\n\n{html.escape(text)}", parse_mode="HTML")
+            sent += 1
+        except TelegramForbiddenError:
+            blocked += 1
+            await asyncio.to_thread(mark_bot_blocked, uid)
+        except Exception:
+            pass
+    return {"status": "ok", "sent": sent, "blocked": blocked, "total": len(recipients)}
 
 # --- Telegram Bot & FSM ---
 bot = Bot(token=BOT_TOKEN)
