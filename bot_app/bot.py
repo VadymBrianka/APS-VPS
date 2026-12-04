@@ -781,7 +781,7 @@ def get_broadcast_recipients(farm_id: Optional[int] = None) -> list[int]:
                     FROM bot_user 
                     WHERE is_active IS TRUE 
                       AND is_bot_blocked IS FALSE 
-                      AND assigned_farm_id = %s;
+                      AND (assigned_farm_id = %s OR assigned_farm_id = 0);
                 """, (farm_id,))
             else:
                 cur.execute("""
@@ -1678,8 +1678,16 @@ def api_sync_status():
         conn.close()
 
 
+_FARMS_SUMMARY_CACHE = {"ts": 0.0, "data": None}
+
+
 @app.get("/api/farms/summary")
 def api_farms_summary():
+    import time as _time
+    now_ts = _time.time()
+    if _FARMS_SUMMARY_CACHE["data"] is not None and (now_ts - _FARMS_SUMMARY_CACHE["ts"]) < 120:
+        return _FARMS_SUMMARY_CACHE["data"]
+
     summary = []
     for f_num, f_info in FARMS.items():
         depts = get_farrowing_locations(f_num)
@@ -1711,7 +1719,10 @@ def api_farms_summary():
             "sow_deaths": sow_deaths,
             "sow_death_pct": sow_pct,
         })
-    return {"farms": summary}
+    result = {"farms": summary}
+    _FARMS_SUMMARY_CACHE["ts"] = now_ts
+    _FARMS_SUMMARY_CACHE["data"] = result
+    return result
 
 
 @app.get("/api/audit/export/xlsx")
@@ -1739,6 +1750,86 @@ def api_audit_export_xlsx(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+class AuditSendFileBody(BaseModel):
+    format: str = "csv"
+    action: str = "ALL"
+    farm_id: str = "0"
+    table_name: str = "all"
+    period: str = "7d"
+    sort: str = "newest"
+    search: str = ""
+
+
+class ReportSendCsvBody(BaseModel):
+    farm_id: int
+    location_id: int
+    include_babyroom: bool = True
+    include_sows: bool = True
+
+
+@app.post("/api/audit/send-file")
+async def api_audit_send_file(request: Request, body: AuditSendFileBody):
+    admin_user = require_admin_from_request(request)
+    fmt = "xlsx" if body.format.lower() == "xlsx" else "csv"
+    if fmt == "xlsx":
+        buf = await asyncio.to_thread(
+            export_audit_xlsx,
+            action=body.action,
+            farm_id=body.farm_id,
+            table_name=body.table_name,
+            period=body.period,
+            sort=body.sort,
+            search=body.search,
+        )
+    else:
+        buf = await asyncio.to_thread(
+            export_audit_csv,
+            action=body.action,
+            farm_id=body.farm_id,
+            table_name=body.table_name,
+            period=body.period,
+            sort=body.sort,
+            search=body.search,
+        )
+    filename = f"audit_report_{body.action.lower()}_{body.period}.{fmt}"
+    await bot.send_document(
+        int(admin_user["id"]),
+        document=BufferedInputFile(buf.getvalue(), filename=filename),
+        caption=f"📊 Звіт аудиту ({body.action}, період: {body.period})",
+    )
+    return {"status": "ok", "filename": filename}
+
+
+@app.post("/api/report/send-csv")
+async def api_report_send_csv(request: Request, body: ReportSendCsvBody):
+    tg_user = require_user_from_request(request)
+    data, _, _ = await asyncio.to_thread(
+        calculate_batches_by_location,
+        body.farm_id,
+        body.location_id,
+        include_babyroom=body.include_babyroom,
+        include_sows=body.include_sows,
+    )
+    if not data:
+        raise HTTPException(status_code=404, detail="Даних для звіту не знайдено")
+    text_buf = io.StringIO()
+    writer = csv.writer(text_buf)
+    writer.writerow(["З", "До", "Днів", "Поросят", "СМ", "На СМ", "Падіж пор.", "% П", "Падіж СМ", "% СМ", "Всього пад.", "% Всього"])
+    for r in data:
+        writer.writerow([
+            r["start_date"], r["end_date"], r["days"], r["liveborn"], r["sows"],
+            f"{r['per_sow']:.2f}", r["piglet_deaths"], f"{r['piglet_death_pct']:.2f}",
+            r["sow_deaths"], f"{r['sow_death_pct']:.2f}", r["total_all_deaths"], f"{r['total_all_pct']:.2f}",
+        ])
+    filename = f"report_f{body.farm_id}_d{body.location_id}.csv"
+    await bot.send_document(
+        int(tg_user["id"]),
+        document=BufferedInputFile(text_buf.getvalue().encode("utf-8-sig"), filename=filename),
+        caption=f"📥 Звіт по опоросах (Ферма №{body.farm_id})",
+    )
+    return {"status": "ok", "filename": filename}
 
 
 @app.get("/api/admin/audit/analytics")
@@ -1858,7 +1949,7 @@ def api_admin_set_user_role(request: Request, target_id: int, body: RoleUpdateBo
 @app.post("/api/admin/users/{target_id}/farm")
 def api_admin_set_user_farm(request: Request, target_id: int, body: FarmAssignBody):
     require_admin_from_request(request)
-    if body.farm_id is not None and body.farm_id not in FARMS:
+    if body.farm_id is not None and body.farm_id != 0 and body.farm_id not in FARMS:
         raise HTTPException(status_code=400, detail="Некоректна ферма")
     update_user_farm(target_id, body.farm_id)
     return {"status": "ok"}

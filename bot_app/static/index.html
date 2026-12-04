@@ -236,19 +236,30 @@
       const [error, setError] = useState(null);
       const [expandedId, setExpandedId] = useState(null);
       const [analytics, setAnalytics] = useState(null);
+      const [analyticsLoading, setAnalyticsLoading] = useState(false);
+      const [analyticsError, setAnalyticsError] = useState(null);
       const [showAnalytics, setShowAnalytics] = useState(false);
+      const [exportMsg, setExportMsg] = useState(null);
+      const [exporting, setExporting] = useState(false);
       const limit = 20;
 
       const authHeaders = initData ? { "X-Telegram-Init-Data": initData } : {};
+
+      const loadAnalytics = () => {
+        setAnalyticsLoading(true);
+        setAnalyticsError(null);
+        fetchJson("/api/admin/audit/analytics?days=7", undefined, authHeaders)
+          .then(data => setAnalytics(data))
+          .catch(err => setAnalyticsError(err.message || "Помилка завантаження антифрод-аналітики"))
+          .finally(() => setAnalyticsLoading(false));
+      };
 
       useEffect(() => {
         const controller = new AbortController();
         fetchJson("/api/audit/tables", controller.signal, authHeaders)
           .then(data => setTables(data.tables || []))
           .catch(() => {});
-        fetchJson("/api/admin/audit/analytics?days=7", controller.signal, authHeaders)
-          .then(data => setAnalytics(data))
-          .catch(() => {});
+        loadAnalytics();
         return () => controller.abort();
       }, [initData]);
 
@@ -284,26 +295,57 @@
       }, [action, farmId, tableName, period, sort, search, offset, initData]);
 
       const handleExportFile = async (ext) => {
-        const params = new URLSearchParams({
-          action,
-          farm_id: farmId,
-          table_name: tableName,
-          period,
-          sort,
-          search,
-        });
-        const endpoint = ext === "xlsx" ? "/api/audit/export/xlsx" : "/api/audit/export";
-        const res = await fetch(`${endpoint}?${params.toString()}`, { headers: authHeaders });
-        if (!res.ok) return;
-        const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `audit_${action.toLowerCase()}_${period}.${ext}`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
+        setExporting(true);
+        setExportMsg(null);
+        try {
+          if (initData) {
+            const res = await fetch("/api/audit/send-file", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", ...authHeaders },
+              body: JSON.stringify({
+                format: ext,
+                action,
+                farm_id: farmId,
+                table_name: tableName,
+                period,
+                sort,
+                search,
+              }),
+            });
+            if (!res.ok) {
+              const err = await res.json().catch(() => ({}));
+              throw new Error(err.detail || `HTTP ${res.status}`);
+            }
+            const data = await res.json();
+            setExportMsg({ type: "ok", text: `✅ Файл ${data.filename} надіслано вам у чат з ботом!` });
+            return;
+          }
+
+          const params = new URLSearchParams({
+            action,
+            farm_id: farmId,
+            table_name: tableName,
+            period,
+            sort,
+            search,
+          });
+          const endpoint = ext === "xlsx" ? "/api/audit/export/xlsx" : "/api/audit/export";
+          const res = await fetch(`${endpoint}?${params.toString()}`, { headers: authHeaders });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `audit_${action.toLowerCase()}_${period}.${ext}`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+        } catch (err) {
+          setExportMsg({ type: "err", text: `❌ Помилка експорту: ${err.message}` });
+        } finally {
+          setExporting(false);
+        }
       };
 
       const resetPage = (fn) => (val) => {
@@ -351,55 +393,83 @@
               </div>
               <div class="flex flex-wrap gap-2">
                 <button
-                  onClick={() => setShowAnalytics(!showAnalytics)}
+                  type="button"
+                  onClick={() => {
+                    const next = !showAnalytics;
+                    setShowAnalytics(next);
+                    if (next && !analytics && !analyticsLoading) loadAnalytics();
+                  }}
                   class="px-3 py-2 text-xs font-semibold rounded-xl bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-all"
                 >
                   🚨 {showAnalytics ? "Сховати антифрод" : "Антифрод (7д)"}
                 </button>
                 <button
+                  type="button"
+                  disabled={exporting}
                   onClick={() => handleExportFile("csv")}
-                  class="px-3 py-2 text-xs font-semibold rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 active:scale-[0.98] transition-all shadow-sm"
+                  class="px-3 py-2 text-xs font-semibold rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 active:scale-[0.98] transition-all shadow-sm"
                 >
                   📥 CSV
                 </button>
                 <button
+                  type="button"
+                  disabled={exporting}
                   onClick={() => handleExportFile("xlsx")}
-                  class="px-3 py-2 text-xs font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 active:scale-[0.98] transition-all shadow-sm"
+                  class="px-3 py-2 text-xs font-semibold rounded-xl bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 active:scale-[0.98] transition-all shadow-sm"
                 >
                   📊 Excel
                 </button>
               </div>
             </div>
 
-            {showAnalytics && analytics && (
+            {exportMsg && (
+              <div class={`p-2.5 rounded-xl text-xs font-semibold ${
+                exportMsg.type === "ok" ? "bg-emerald-50 text-emerald-800 border border-emerald-200" : "bg-rose-50 text-rose-700 border border-rose-200"
+              }`}>
+                {exportMsg.text}
+              </div>
+            )}
+
+            {showAnalytics && (
               <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
-                <div class="text-xs font-bold text-slate-900">🚨 Антифрод-аналітика за останні 7 днів</div>
-                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div>
-                    <div class="text-[11px] font-semibold text-slate-500 mb-1.5">Топ користувачів за змінами/видаленнями:</div>
-                    <div class="space-y-1">
-                      {(analytics.top_actors || []).length === 0 && <div class="text-xs text-slate-400">Немає даних</div>}
-                      {(analytics.top_actors || []).map((a, i) => (
-                        <div key={i} class="flex justify-between text-xs bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
-                          <span class="font-medium truncate mr-2">{a.actor}</span>
-                          <span class="tabular-nums shrink-0">✏️ {a.updated_cnt} | 🗑️ <strong class="text-rose-600">{a.deleted_cnt}</strong></span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                  <div>
-                    <div class="text-[11px] font-semibold text-slate-500 mb-1.5">Останні видалення критичних записів:</div>
-                    <div class="space-y-1">
-                      {(analytics.recent_critical_deletes || []).length === 0 && <div class="text-xs text-slate-400">Критичних видалень не зафіксовано</div>}
-                      {(analytics.recent_critical_deletes || []).slice(0, 5).map(c => (
-                        <div key={c.id} class="text-xs bg-white px-2.5 py-1.5 rounded-lg border border-rose-200 flex justify-between">
-                          <span class="font-mono font-semibold text-rose-700">{c.table_name}</span>
-                          <span class="text-slate-500 truncate ml-2">{c.audit_changed_by || "Невідомо"} • {(c.audit_changed_at || "").slice(0, 10)}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
+                <div class="flex items-center justify-between">
+                  <div class="text-xs font-bold text-slate-900">🚨 Антифрод-аналітика за останні 7 днів</div>
+                  <button type="button" onClick={loadAnalytics} class="text-[11px] font-semibold text-blue-600 hover:underline">🔄 Оновити</button>
                 </div>
+                {analyticsLoading && <div class="text-xs text-slate-500">Завантаження аналітики...</div>}
+                {analyticsError && (
+                  <div class="text-xs text-rose-600 font-medium">
+                    Помилка: {analyticsError} (переконайтеся, що бекенд на Render оновився)
+                  </div>
+                )}
+                {!analyticsLoading && !analyticsError && analytics && (
+                  <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <div class="text-[11px] font-semibold text-slate-500 mb-1.5">Топ користувачів за змінами/видаленнями:</div>
+                      <div class="space-y-1">
+                        {(analytics.top_actors || []).length === 0 && <div class="text-xs text-slate-400">Немає даних</div>}
+                        {(analytics.top_actors || []).map((a, i) => (
+                          <div key={i} class="flex justify-between text-xs bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
+                            <span class="font-medium truncate mr-2">{a.actor}</span>
+                            <span class="tabular-nums shrink-0">✏️ {a.updated_cnt} | 🗑️ <strong class="text-rose-600">{a.deleted_cnt}</strong></span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <div class="text-[11px] font-semibold text-slate-500 mb-1.5">Останні видалення критичних записів:</div>
+                      <div class="space-y-1">
+                        {(analytics.recent_critical_deletes || []).length === 0 && <div class="text-xs text-slate-400">Критичних видалень не зафіксовано</div>}
+                        {(analytics.recent_critical_deletes || []).slice(0, 5).map(c => (
+                          <div key={c.id} class="text-xs bg-white px-2.5 py-1.5 rounded-lg border border-rose-200 flex justify-between">
+                            <span class="font-mono font-semibold text-rose-700">{c.table_name}</span>
+                            <span class="text-slate-500 truncate ml-2">{c.audit_changed_by || "Невідомо"} • {(c.audit_changed_at || "").slice(0, 10)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -1217,45 +1287,61 @@
                 placeholder="🔍 Пошук користувача за ім'ям, @username або ID..."
                 class="w-full px-3.5 py-2.5 text-xs rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none"
               />
-              <div class="space-y-2">
-                {users.map(u => {
-                  const initials = (u.first_name || "U").slice(0, 1).toUpperCase();
-                  return (
-                    <div key={u.telegram_id} class="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl border border-slate-200/80 bg-slate-50/50 text-xs">
-                      <div class="flex items-center gap-3 min-w-0">
-                        <div class={`w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm shrink-0 ${
-                          u.role === "admin" ? "bg-amber-100 text-amber-800" : "bg-blue-100 text-blue-700"
-                        }`}>
-                          {initials}
-                        </div>
-                        <div class="min-w-0">
-                          <div class="font-bold text-slate-900 truncate">
-                            {u.role === "admin" ? "👑 " : ""}{u.first_name} {u.username ? `(@${u.username})` : ""}
-                          </div>
-                          <div class="text-[11px] text-slate-500 tabular-nums">ID: {u.telegram_id} • Звітів: {u.reports_generated_count}</div>
-                        </div>
-                      </div>
-                      <div class="flex items-center gap-2 shrink-0">
-                        <select
-                          value={u.assigned_farm_id ?? ""}
-                          onChange={(e) => assignUserFarm(u, e.target.value)}
-                          class="px-2 py-1.5 text-[11px] font-medium rounded-lg border border-slate-200 bg-white"
-                        >
-                          <option value="">Без ферми</option>
-                          {FARMS.map(f => <option key={f.id} value={String(f.id)}>{f.short}</option>)}
-                        </select>
-                        <button
-                          onClick={() => toggleRole(u)}
-                          class={`px-3 py-1.5 rounded-xl font-semibold transition-all ${
-                            u.role === "admin" ? "bg-rose-50 text-rose-700 hover:bg-rose-100" : "bg-blue-50 text-blue-700 hover:bg-blue-100"
-                          }`}
-                        >
-                          {u.role === "admin" ? "Зняти Admin" : "Дати Admin"}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+              <div class="overflow-x-auto border border-slate-200 rounded-xl">
+                <table class="w-full text-xs text-left">
+                  <thead class="bg-slate-50 text-slate-500 text-[11px] uppercase">
+                    <tr>
+                      <th class="px-3 py-2.5 border-b border-slate-200">Користувач</th>
+                      <th class="px-3 py-2.5 border-b border-slate-200">Ферма</th>
+                      <th class="px-3 py-2.5 border-b border-slate-200 text-right">Роль</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-100">
+                    {users.map(u => {
+                      const initials = (u.first_name || "U").slice(0, 1).toUpperCase();
+                      return (
+                        <tr key={u.telegram_id} class="hover:bg-slate-50/70">
+                          <td class="px-3 py-2.5">
+                            <div class="flex items-center gap-2.5 min-w-0">
+                              <div class={`w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs shrink-0 ${
+                                u.role === "admin" ? "bg-amber-100 text-amber-800" : "bg-blue-100 text-blue-700"
+                              }`}>
+                                {initials}
+                              </div>
+                              <div class="min-w-0">
+                                <div class="font-bold text-slate-900 truncate">
+                                  {u.role === "admin" ? "👑 " : ""}{u.first_name} {u.username ? `(@${u.username})` : ""}
+                                </div>
+                                <div class="text-[11px] text-slate-500 tabular-nums">ID: {u.telegram_id} • Звітів: {u.reports_generated_count}</div>
+                              </div>
+                            </div>
+                          </td>
+                          <td class="px-3 py-2.5">
+                            <select
+                              value={u.assigned_farm_id === null || u.assigned_farm_id === undefined ? "" : String(u.assigned_farm_id)}
+                              onChange={(e) => assignUserFarm(u, e.target.value)}
+                              class="px-2.5 py-1.5 text-[11px] font-medium rounded-lg border border-slate-200 bg-white"
+                            >
+                              <option value="">— Без ферми —</option>
+                              <option value="0">🌐 Всі ферми</option>
+                              {FARMS.map(f => <option key={f.id} value={String(f.id)}>{f.short}</option>)}
+                            </select>
+                          </td>
+                          <td class="px-3 py-2.5 text-right">
+                            <button
+                              onClick={() => toggleRole(u)}
+                              class={`px-3 py-1.5 rounded-xl font-semibold transition-all ${
+                                u.role === "admin" ? "bg-rose-50 text-rose-700 hover:bg-rose-100" : "bg-blue-50 text-blue-700 hover:bg-blue-100"
+                              }`}
+                            >
+                              {u.role === "admin" ? "Зняти Admin" : "Дати Admin"}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
               <div class="flex justify-between items-center pt-2 text-xs">
                 <button disabled={usersOffset === 0} onClick={() => setUsersOffset(Math.max(0, usersOffset - 15))} class="px-3.5 py-2 border border-slate-200 rounded-xl disabled:opacity-40 font-semibold">⬅️ Назад</button>
@@ -1367,20 +1453,32 @@
     function FarmComparisonPanel() {
       const [farms, setFarms] = useState([]);
       const [loading, setLoading] = useState(true);
+      const [errMsg, setErrMsg] = useState(null);
+
+      const loadSummary = () => {
+        setLoading(true);
+        setErrMsg(null);
+        fetchJson("/api/farms/summary")
+          .then(d => setFarms(d.farms || []))
+          .catch(err => setErrMsg(err.message || "Помилка завантаження порівняння ферм"))
+          .finally(() => setLoading(false));
+      };
 
       useEffect(() => {
-        const controller = new AbortController();
-        setLoading(true);
-        fetchJson("/api/farms/summary", controller.signal)
-          .then(d => setFarms(d.farms || []))
-          .catch(() => {})
-          .finally(() => {
-            if (!controller.signal.aborted) setLoading(false);
-          });
-        return () => controller.abort();
+        loadSummary();
       }, []);
 
       if (loading) return <SkeletonRows count={3} />;
+      if (errMsg) {
+        return (
+          <div class="bg-rose-50 border border-rose-200 rounded-2xl p-5 text-center space-y-2 animate-fade-up">
+            <div class="text-xs font-semibold text-rose-700">Не вдалося завантажити порівняння ферм: {errMsg}</div>
+            <button onClick={loadSummary} class="px-4 py-2 text-xs font-bold rounded-xl bg-rose-600 text-white hover:bg-rose-700">
+              🔄 Спробувати ще раз
+            </button>
+          </div>
+        );
+      }
 
       return (
         <div class="space-y-3 animate-fade-up">
@@ -1576,8 +1674,32 @@
         return { totalLiveborn, totalSows, avgPerSow, deathPct };
       }, [filteredReportData]);
 
-      const exportReportCsv = () => {
+      const [reportCsvMsg, setReportCsvMsg] = useState(null);
+
+      const exportReportCsv = async () => {
         if (!filteredReportData.length) return;
+        setReportCsvMsg(null);
+        if (initData) {
+          try {
+            const res = await fetch("/api/report/send-csv", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Telegram-Init-Data": initData },
+              body: JSON.stringify({
+                farm_id: farmId,
+                location_id: selectedDept,
+                include_babyroom: includeBabyroom,
+                include_sows: includeSows,
+              }),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json();
+            setReportCsvMsg(`✅ Файл ${data.filename} надіслано вам у чат з ботом!`);
+            return;
+          } catch (err) {
+            setReportCsvMsg(`❌ Помилка: ${err.message}`);
+            return;
+          }
+        }
         const headers = ["З", "До", "Днів", "Поросят", "СМ", "На СМ", "Падіж пор.", "% П", "Падіж СМ", "% СМ", "Всього пад.", "% Всього"];
         const lines = [headers.join(",")];
         filteredReportData.forEach(r => {
@@ -1822,6 +1944,11 @@
                         </button>
                       </div>
                     </div>
+                    {reportCsvMsg && (
+                      <div class="px-4 py-2 bg-emerald-50 text-emerald-800 border-b border-emerald-200 text-xs font-semibold">
+                        {reportCsvMsg}
+                      </div>
+                    )}
                     <div class="overflow-x-auto max-h-[65vh]">
                       <table class="report-table w-full text-xs text-center border-collapse text-slate-700 tabular-nums">
                         <thead>
