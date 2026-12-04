@@ -31,6 +31,8 @@ CF_CLIENT_SECRET = os.getenv("CF_CLIENT_SECRET")
 CF_TOKEN_DURATION = int(os.getenv("CF_TOKEN_DURATION", 60))
 INITIAL_SINCE = os.getenv("INITIAL_SINCE", "2026-10-25T00:00:00Z")
 SYNC_INTERVAL_SECONDS = int(os.getenv("SYNC_INTERVAL_SECONDS", 300))
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
+CRITICAL_AUDIT_TABLES = {"death", "farrowing", "sow", "litter"}
 
 TABLE_SCHEMAS = {}
 ACCOUNT_CACHE = {}
@@ -490,7 +492,36 @@ def _insert_audit_record(
     )
 
 
-def process_delta_table(conn, table_name: str, payload: dict, audit_conn=None):
+def _send_critical_delete_alerts(main_conn, alerts: list[dict]):
+    """Надсилає адміністраторам сповіщення в Telegram при видаленні критичних записів."""
+    if not BOT_TOKEN or not alerts:
+        return
+    try:
+        with main_conn.cursor() as cur:
+            cur.execute("SELECT telegram_id FROM bot_user WHERE role = 'admin' AND is_active = TRUE AND is_bot_blocked = FALSE;")
+            admin_ids = [r[0] for r in cur.fetchall()]
+        if not admin_ids:
+            return
+        lines = ["🚨 <b>Антифрод-алерт: видалення записів у CloudFarms</b>"]
+        for a in alerts[:10]:
+            lines.append(f"• <code>{a['table']}</code> ({a['pk']}) — 👤 {a['actor'] or 'Невідомо'}")
+        if len(alerts) > 10:
+            lines.append(f"<i>...та ще {len(alerts) - 10} видалень</i>")
+        text = "\n".join(lines)
+        for aid in admin_ids:
+            try:
+                requests.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                    json={"chat_id": aid, "text": text, "parse_mode": "HTML"},
+                    timeout=5,
+                )
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def process_delta_table(conn, table_name: str, payload: dict, audit_conn=None, delete_alerts: list = None):
     """Виконує Upsert/Delete в основній БД та логує оновлені/видалені записи в БД аудиту."""
     table_def = TABLE_SCHEMAS.get(table_name)
     if not table_def:
@@ -600,6 +631,9 @@ def process_delta_table(conn, table_name: str, payload: dict, audit_conn=None):
                     changed_by_id=actor_id,
                     changed_fields=None,
                 )
+                if delete_alerts is not None and table_name in CRITICAL_AUDIT_TABLES:
+                    pk_str = ", ".join(f"{k}={old_row.get(k)}" for k in keys)
+                    delete_alerts.append({"table": table_name, "pk": pk_str, "actor": actor_name})
 
         where_clauses = [
             sql.SQL("{col} = {placeholder}").format(
@@ -650,22 +684,25 @@ def sync_cycle():
 
         conn = get_db_connection()
         audit_conn = get_audit_connection()
+        delete_alerts = []
         try:
             _load_account_cache(conn)
             # Спочатку оновлюємо account (якщо є в дельті), щоб кеш імен був актуальним
             if isinstance(data.get("account"), dict):
-                process_delta_table(conn, "account", data["account"], audit_conn=audit_conn)
+                process_delta_table(conn, "account", data["account"], audit_conn=audit_conn, delete_alerts=delete_alerts)
                 _load_account_cache(conn)
 
             for key, value in data.items():
                 if key == "account":
                     continue
                 if isinstance(value, dict) and ("upserted" in value or "deleted" in value):
-                    process_delta_table(conn, key, value, audit_conn=audit_conn)
+                    process_delta_table(conn, key, value, audit_conn=audit_conn, delete_alerts=delete_alerts)
 
             conn.commit()
             if audit_conn:
                 audit_conn.commit()
+            if delete_alerts:
+                _send_critical_delete_alerts(conn, delete_alerts)
         except Exception:
             conn.rollback()
             if audit_conn:

@@ -4,6 +4,7 @@ import csv
 import html
 import hmac
 import json
+import base64
 import hashlib
 import asyncio
 import logging
@@ -268,6 +269,140 @@ def export_audit_csv(
     return byte_buf
 
 
+def export_audit_xlsx(
+    action: str = "ALL",
+    farm_id=None,
+    table_name: str = None,
+    period: str = "7d",
+    sort: str = "newest",
+    search: str = None,
+    limit: int = 2000,
+) -> io.BytesIO:
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+
+    rows, _, _ = query_audit_events(
+        action=action, farm_id=farm_id, table_name=table_name,
+        period=period, sort=sort, search=search, limit=limit, offset=0,
+    )
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Audit Report"
+
+    headers = [
+        "ID події", "Таблиця", "Дія", "Ферма", "ID запису (PK)",
+        "Хто змінив", "Коли змінено", "Змінені поля (було -> стало)", "Повний запис (JSON)",
+    ]
+    ws.append(headers)
+    header_fill = PatternFill("solid", fgColor="0F172A")
+    header_font = Font(bold=True, color="FFFFFF")
+    for cell in ws[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    upd_fill = PatternFill("solid", fgColor="FEF3C7")
+    del_fill = PatternFill("solid", fgColor="FEE2E2")
+
+    for r in rows:
+        diff_parts = []
+        for col, ch in (r.get("audit_changed_fields") or {}).items():
+            diff_parts.append(f"{col}: {ch.get('old')} -> {ch.get('new')}")
+        pk_str = ", ".join(f"{k}={v}" for k, v in (r.get("record_pk") or {}).items())
+        ws.append([
+            r.get("id"),
+            r.get("table_name"),
+            r.get("audit_action"),
+            r.get("farm_label"),
+            pk_str,
+            r.get("audit_changed_by") or "",
+            (r.get("audit_changed_at") or "")[:19].replace("T", " "),
+            "; ".join(diff_parts),
+            json.dumps(r.get("record_snapshot") or {}, ensure_ascii=False),
+        ])
+        row_idx = ws.max_row
+        fill = del_fill if r.get("audit_action") == "DELETED" else upd_fill
+        ws.cell(row=row_idx, column=3).fill = fill
+
+    widths = [10, 20, 12, 16, 22, 24, 20, 48, 60]
+    for idx, w in enumerate(widths, start=1):
+        col_letter = ws.cell(row=1, column=idx).column_letter
+        ws.column_dimensions[col_letter].width = w
+
+    out = io.BytesIO()
+    wb.save(out)
+    out.seek(0)
+    return out
+
+
+def get_audit_analytics(days: int = 7) -> dict:
+    conn = get_audit_db()
+    if not conn:
+        return {"top_actors": [], "top_tables": [], "recent_critical_deletes": []}
+    since_dt = datetime.now(timezone.utc) - timedelta(days=days)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COALESCE(audit_changed_by, 'Невідомо') AS actor,
+                    COUNT(*) AS total,
+                    COUNT(*) FILTER (WHERE audit_action = 'UPDATED') AS updated_cnt,
+                    COUNT(*) FILTER (WHERE audit_action = 'DELETED') AS deleted_cnt
+                FROM audit_events
+                WHERE audit_changed_at >= %s
+                GROUP BY actor
+                ORDER BY deleted_cnt DESC, total DESC
+                LIMIT 10;
+                """,
+                (since_dt,),
+            )
+            top_actors = [dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                """
+                SELECT
+                    table_name,
+                    COUNT(*) AS total,
+                    COUNT(*) FILTER (WHERE audit_action = 'UPDATED') AS updated_cnt,
+                    COUNT(*) FILTER (WHERE audit_action = 'DELETED') AS deleted_cnt
+                FROM audit_events
+                WHERE audit_changed_at >= %s
+                GROUP BY table_name
+                ORDER BY total DESC
+                LIMIT 10;
+                """,
+                (since_dt,),
+            )
+            top_tables = [dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                """
+                SELECT id, table_name, record_pk, farm_id, audit_changed_by, audit_changed_at
+                FROM audit_events
+                WHERE audit_action = 'DELETED'
+                  AND table_name IN ('death', 'farrowing', 'sow', 'litter')
+                ORDER BY audit_changed_at DESC
+                LIMIT 10;
+                """
+            )
+            critical = []
+            for r in cur.fetchall():
+                item = dict(r)
+                item["farm_label"] = _farm_label_by_db_id(item.get("farm_id"))
+                if isinstance(item.get("audit_changed_at"), datetime):
+                    item["audit_changed_at"] = item["audit_changed_at"].isoformat()
+                critical.append(item)
+
+            return {
+                "top_actors": top_actors,
+                "top_tables": top_tables,
+                "recent_critical_deletes": critical,
+            }
+    finally:
+        conn.close()
+
+
 def verify_telegram_init_data(init_data: str) -> dict | None:
     """Перевіряє підпис Telegram WebApp initData через BOT_TOKEN."""
     if not init_data or not BOT_TOKEN:
@@ -328,6 +463,7 @@ def _serialize_rows(rows: list[dict]) -> list[dict]:
 class FeedbackCreateBody(BaseModel):
     feedback_type: str
     text_content: str
+    photo_base64: Optional[str] = None
 
 
 class TextMessageBody(BaseModel):
@@ -336,6 +472,10 @@ class TextMessageBody(BaseModel):
 
 class RoleUpdateBody(BaseModel):
     role: str
+
+
+class FarmAssignBody(BaseModel):
+    farm_id: Optional[int] = None
 
 
 class FeedbackStatusBody(BaseModel):
@@ -527,19 +667,66 @@ def get_admin_metrics() -> dict:
     finally:
         conn.close()
 
-def get_recent_users(limit: int = 10, offset: int = 0) -> list[dict]:
+def get_recent_users(limit: int = 10, offset: int = 0, search: str = "") -> tuple[list[dict], int]:
     conn = get_db()
     try:
         with conn.cursor() as cur:
-            cur.execute("""
-                SELECT 
-                    telegram_id, username, first_name, last_name,
-                    role, is_active, is_bot_blocked, reports_generated_count, last_seen_at
-                FROM bot_user
-                ORDER BY last_seen_at DESC
-                LIMIT %s OFFSET %s;
-            """, (limit, offset))
-            return cur.fetchall()
+            if search and search.strip():
+                like = f"%{search.strip()}%"
+                cur.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM bot_user
+                    WHERE COALESCE(first_name, '') ILIKE %s
+                       OR COALESCE(username, '') ILIKE %s
+                       OR telegram_id::text ILIKE %s;
+                    """,
+                    (like, like, like),
+                )
+                total = int((cur.fetchone() or {}).get("cnt") or 0)
+                cur.execute(
+                    """
+                    SELECT
+                        telegram_id, username, first_name, last_name,
+                        role, assigned_farm_id, is_active, is_bot_blocked,
+                        reports_generated_count, last_seen_at
+                    FROM bot_user
+                    WHERE COALESCE(first_name, '') ILIKE %s
+                       OR COALESCE(username, '') ILIKE %s
+                       OR telegram_id::text ILIKE %s
+                    ORDER BY last_seen_at DESC
+                    LIMIT %s OFFSET %s;
+                    """,
+                    (like, like, like, limit, offset),
+                )
+            else:
+                cur.execute("SELECT COUNT(*) AS cnt FROM bot_user;")
+                total = int((cur.fetchone() or {}).get("cnt") or 0)
+                cur.execute(
+                    """
+                    SELECT
+                        telegram_id, username, first_name, last_name,
+                        role, assigned_farm_id, is_active, is_bot_blocked,
+                        reports_generated_count, last_seen_at
+                    FROM bot_user
+                    ORDER BY last_seen_at DESC
+                    LIMIT %s OFFSET %s;
+                    """,
+                    (limit, offset),
+                )
+            return cur.fetchall(), total
+    finally:
+        conn.close()
+
+
+def update_user_farm(telegram_id: int, farm_id: Optional[int]):
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE bot_user SET assigned_farm_id = %s, updated_at = NOW() WHERE telegram_id = %s;",
+                (farm_id, telegram_id),
+            )
+        conn.commit()
     finally:
         conn.close()
 
@@ -1471,15 +1658,114 @@ def api_my_feedbacks(request: Request, filter_type: str = Query("all")):
     return {"items": _serialize_rows(rows)}
 
 
+@app.get("/api/sync/status")
+def api_sync_status():
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT next_since, updated_at FROM sync_state WHERE pipeline_name = 'cloudfarms_main';")
+            row = cur.fetchone()
+            if not row:
+                return {"next_since": None, "updated_at": None}
+            upd = row.get("updated_at")
+            return {
+                "next_since": row.get("next_since"),
+                "updated_at": upd.isoformat() if isinstance(upd, datetime) else upd,
+            }
+    except Exception:
+        return {"next_since": None, "updated_at": None}
+    finally:
+        conn.close()
+
+
+@app.get("/api/farms/summary")
+def api_farms_summary():
+    summary = []
+    for f_num, f_info in FARMS.items():
+        depts = get_farrowing_locations(f_num)
+        liveborn = 0
+        sows = 0
+        piglet_deaths = 0
+        sow_deaths = 0
+        for d in depts:
+            rows, _, _ = calculate_batches_by_location(
+                f_num, d["id"], include_babyroom=f_info.get("has_br", False), include_sows=True
+            )
+            for r in rows:
+                liveborn += r.get("liveborn") or 0
+                sows += r.get("sows") or 0
+                piglet_deaths += r.get("all_piglet_deaths") if r.get("all_piglet_deaths") is not None else (r.get("piglet_deaths") or 0)
+                sow_deaths += r.get("sow_deaths") or 0
+        per_sow = round(liveborn / sows, 2) if sows > 0 else 0.0
+        piglet_pct = round((piglet_deaths / liveborn) * 100, 2) if liveborn > 0 else 0.0
+        sow_pct = round((sow_deaths / sows) * 100, 2) if sows > 0 else 0.0
+        summary.append({
+            "farm_id": f_num,
+            "name": f_info["name"],
+            "departments_count": len(depts),
+            "liveborn": liveborn,
+            "sows": sows,
+            "per_sow": per_sow,
+            "piglet_deaths": piglet_deaths,
+            "piglet_death_pct": piglet_pct,
+            "sow_deaths": sow_deaths,
+            "sow_death_pct": sow_pct,
+        })
+    return {"farms": summary}
+
+
+@app.get("/api/audit/export/xlsx")
+def api_audit_export_xlsx(
+    request: Request,
+    action: str = Query("ALL"),
+    farm_id: str = Query("0"),
+    table_name: str = Query("all"),
+    period: str = Query("7d"),
+    sort: str = Query("newest"),
+    search: str = Query(""),
+):
+    require_admin_from_request(request)
+    xlsx_buf = export_audit_xlsx(
+        action=action,
+        farm_id=farm_id,
+        table_name=table_name,
+        period=period,
+        sort=sort,
+        search=search,
+    )
+    filename = f"audit_report_{action.lower()}_{period}.xlsx"
+    return StreamingResponse(
+        xlsx_buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/admin/audit/analytics")
+def api_admin_audit_analytics(request: Request, days: int = Query(7, ge=1, le=90)):
+    require_admin_from_request(request)
+    return get_audit_analytics(days=days)
+
+
 @app.post("/api/feedbacks")
 async def api_create_feedback(request: Request, body: FeedbackCreateBody):
     tg_user = require_user_from_request(request)
     text = (body.text_content or "").strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="Текст звернення не може бути порожнім")
+    if not text and not body.photo_base64:
+        raise HTTPException(status_code=400, detail="Текст або фото звернення не може бути порожнім")
     fb_type = body.feedback_type if body.feedback_type in ("complaint", "suggestion") else "suggestion"
     user_id = int(tg_user["id"])
-    fb_id = await asyncio.to_thread(save_feedback, user_id, fb_type, "text", text)
+
+    photo_bytes = None
+    if body.photo_base64:
+        try:
+            raw_b64 = body.photo_base64.split(",")[-1]
+            photo_bytes = base64.b64decode(raw_b64)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Некоректний формат фото")
+
+    content_type = "photo" if photo_bytes else "text"
+    fb_id = await asyncio.to_thread(save_feedback, user_id, fb_type, content_type, text or "(фото)", None)
 
     type_label = "⚠️ Скарга" if fb_type == "complaint" else "💡 Пропозиція / Зауваження"
     uname = f"@{tg_user.get('username')}" if tg_user.get("username") else str(user_id)
@@ -1492,7 +1778,15 @@ async def api_create_feedback(request: Request, body: FeedbackCreateBody):
     admin_ids = await asyncio.to_thread(get_all_admin_ids)
     for aid in admin_ids:
         try:
-            await bot.send_message(aid, notify_text, parse_mode="HTML")
+            if photo_bytes:
+                await bot.send_photo(
+                    aid,
+                    photo=BufferedInputFile(photo_bytes, filename=f"feedback_{fb_id}.jpg"),
+                    caption=notify_text[:1024],
+                    parse_mode="HTML",
+                )
+            else:
+                await bot.send_message(aid, notify_text, parse_mode="HTML")
         except Exception:
             pass
     return {"status": "ok", "id": fb_id}
@@ -1539,11 +1833,15 @@ def api_admin_metrics(request: Request):
 
 
 @app.get("/api/admin/users")
-def api_admin_users(request: Request, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0)):
+def api_admin_users(
+    request: Request,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    search: str = Query(""),
+):
     require_admin_from_request(request)
-    users = get_recent_users(limit=limit, offset=offset)
-    metrics = get_admin_metrics()
-    return {"items": _serialize_rows(users), "total": metrics.get("total_users", len(users))}
+    users, total = get_recent_users(limit=limit, offset=offset, search=search)
+    return {"items": _serialize_rows(users), "total": total}
 
 
 @app.post("/api/admin/users/{target_id}/role")
@@ -1555,6 +1853,59 @@ def api_admin_set_user_role(request: Request, target_id: int, body: RoleUpdateBo
         raise HTTPException(status_code=400, detail="Не можна понизити власну роль")
     update_user_role(target_id, body.role)
     return {"status": "ok"}
+
+
+@app.post("/api/admin/users/{target_id}/farm")
+def api_admin_set_user_farm(request: Request, target_id: int, body: FarmAssignBody):
+    require_admin_from_request(request)
+    if body.farm_id is not None and body.farm_id not in FARMS:
+        raise HTTPException(status_code=400, detail="Некоректна ферма")
+    update_user_farm(target_id, body.farm_id)
+    return {"status": "ok"}
+
+
+@app.get("/api/admin/sync/status")
+def api_admin_sync_status(request: Request):
+    require_admin_from_request(request)
+    sync_info = api_sync_status()
+    counts = {}
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            for tbl in ("sow", "farrowing", "death", "location"):
+                try:
+                    cur.execute(f"SELECT COUNT(*) AS c FROM {tbl};")
+                    counts[tbl] = int((cur.fetchone() or {}).get("c") or 0)
+                except Exception:
+                    counts[tbl] = 0
+    finally:
+        conn.close()
+
+    audit_total = 0
+    aconn = get_audit_db()
+    if aconn:
+        try:
+            with aconn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) AS c FROM audit_events;")
+                audit_total = int((cur.fetchone() or {}).get("c") or 0)
+        except Exception:
+            pass
+        finally:
+            aconn.close()
+
+    return {"sync": sync_info, "table_counts": counts, "audit_events_count": audit_total}
+
+
+@app.post("/api/admin/sync/trigger")
+async def api_admin_sync_trigger(request: Request):
+    require_admin_from_request(request)
+    import sys
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    import sync_service
+    await asyncio.to_thread(sync_service.sync_cycle)
+    return {"status": "ok", "sync": api_sync_status()}
 
 
 @app.get("/api/admin/feedbacks")
