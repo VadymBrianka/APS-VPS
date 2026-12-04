@@ -3,25 +3,30 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>Звіт по опоросах</title>
+  <title>CloudFarms Analytics</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
     :root {
       color-scheme: light;
     }
 
-    html,
-    body {
+    html, body {
       min-height: 100%;
-      background: #f1f5f9;
+      background: #f8fafc;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      color: #0f172a;
+      -webkit-tap-highlight-color: transparent;
     }
 
-    body {
-      color: #0f172a;
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
     }
 
     .sticky-col {
@@ -29,23 +34,51 @@
       left: 0;
       z-index: 10;
       background: #ffffff;
+      box-shadow: 2px 0 6px -2px rgba(15, 23, 42, 0.08);
+    }
+
+    .report-table thead th {
+      position: sticky;
+      top: 0;
+      z-index: 15;
     }
 
     .report-table thead .sticky-col {
-      background: #1e293b;
+      z-index: 20;
+      background: #0f172a;
       color: #ffffff;
+    }
+
+    .report-table tr.is-current-row .sticky-col {
+      background: #eff6ff;
     }
 
     .report-table th,
     .report-table td {
       white-space: nowrap;
     }
+
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+
+    @keyframes fadeSlideUp {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .animate-fade-up {
+      animation: fadeSlideUp 0.2s ease-out;
+    }
   </style>
 </head>
-<body class="bg-slate-100 text-slate-900 font-sans antialiased p-3">
+<body class="bg-slate-50 text-slate-900 antialiased pb-24 md:pb-10">
   <div id="root">
-    <div id="app-status" style="max-width: 720px; margin: 20px auto; padding: 20px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 12px; color: #334155; font: 14px Arial, sans-serif;">
-      Завантаження Mini App...
+    <div id="app-status" style="max-width: 480px; margin: 40px auto; padding: 24px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; color: #475569; font: 14px Inter, Arial, sans-serif; text-align: center; box-shadow: 0 4px 20px rgba(15,23,42,0.05);">
+      Завантаження CloudFarms Analytics...
     </div>
   </div>
 
@@ -54,23 +87,25 @@
       const root = document.getElementById("root");
       const status = document.getElementById("app-status");
       if (status && root && root.children.length === 1) {
-        status.innerHTML = "Mini App не завантажилася. Закрийте це вікно та відкрийте нову кнопку в чаті з ботом.";
+        status.innerHTML = "Mini App не завантажилася. Закрийте це вікно та відкрийте її знову через кнопку в боті.";
       }
     }, 10000);
     window.addEventListener("error", (event) => {
       const status = document.getElementById("app-status");
       if (status && event.message) {
-        status.textContent = `Помилка завантаження Mini App: ${event.message}`;
+        status.textContent = `Помилка завантаження: ${event.message}`;
       }
     });
   </script>
 
   <script type="text/babel">
-    const { useState, useEffect } = React;
+    const { useState, useEffect, useMemo } = React;
     const tg = window.Telegram?.WebApp;
 
     if (tg) {
+      tg.ready();
       tg.expand();
+      if (tg.setHeaderColor) tg.setHeaderColor("#ffffff");
     }
 
     async function fetchJson(url, signal, headers = {}) {
@@ -82,10 +117,54 @@
     }
 
     const FARMS = [
-      { id: 1, name: "Ферма №1 (с. Настасів)" },
-      { id: 7, name: "Ферма №7 (с. Старе місто)" },
-      { id: 14, name: "Ферма №14 (с. Зарожани)" }
+      { id: 1, short: "Ферма №1", city: "с. Настасів", name: "Ферма №1 (с. Настасів)" },
+      { id: 7, short: "Ферма №7", city: "с. Старе місто", name: "Ферма №7 (с. Старе місто)" },
+      { id: 14, short: "Ферма №14", city: "с. Зарожани", name: "Ферма №14 (с. Зарожани)" }
     ];
+
+    const FB_STATUS_LABEL = {
+      new: { text: "Нове", cls: "bg-blue-50 text-blue-700 ring-1 ring-blue-600/20" },
+      in_progress: { text: "В роботі", cls: "bg-amber-50 text-amber-700 ring-1 ring-amber-600/20" },
+      resolved: { text: "Вирішено", cls: "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-600/20" },
+    };
+
+    function ToggleSwitch({ id, checked, onChange, label, hint }) {
+      return (
+        <label htmlFor={id} class="flex items-center justify-between gap-3 py-2 cursor-pointer select-none">
+          <div>
+            <div class="text-xs font-semibold text-slate-800">{label}</div>
+            {hint && <div class="text-[11px] text-slate-500">{hint}</div>}
+          </div>
+          <div class="relative inline-flex items-center shrink-0">
+            <input
+              id={id}
+              type="checkbox"
+              checked={checked}
+              onChange={(e) => onChange(e.target.checked)}
+              class="sr-only peer"
+            />
+            <div class="w-10 h-6 bg-slate-200 rounded-full peer peer-checked:bg-blue-600 transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-5 after:w-5 after:shadow-sm after:transition-all peer-checked:after:translate-x-4"></div>
+          </div>
+        </label>
+      );
+    }
+
+    function SkeletonRows({ count = 3 }) {
+      return (
+        <div class="space-y-3 animate-pulse">
+          {Array.from({ length: count }).map((_, i) => (
+            <div key={i} class="bg-white rounded-2xl p-4 border border-slate-200/80 space-y-2.5">
+              <div class="flex justify-between">
+                <div class="h-4 w-32 bg-slate-200 rounded-md"></div>
+                <div class="h-4 w-16 bg-slate-200 rounded-full"></div>
+              </div>
+              <div class="h-3 w-3/4 bg-slate-100 rounded"></div>
+              <div class="h-3 w-1/2 bg-slate-100 rounded"></div>
+            </div>
+          ))}
+        </div>
+      );
+    }
 
     function AuditPanel({ initData }) {
       const [action, setAction] = useState("ALL");
@@ -173,107 +252,117 @@
       };
 
       return (
-        <div class="space-y-4">
-          {/* Зведена статистика */}
-          <div class="grid grid-cols-3 gap-2">
-            <div class="bg-white rounded-xl p-3 shadow-sm border border-slate-200 text-center">
-              <div class="text-xs text-slate-500">Усього подій</div>
-              <div class="text-lg font-bold text-slate-900">{summary.total}</div>
+        <div class="space-y-4 animate-fade-up">
+          {/* Зведені KPI-картки */}
+          <div class="grid grid-cols-3 gap-2.5">
+            <div class="bg-white rounded-2xl p-3.5 shadow-sm border border-slate-200/80">
+              <div class="text-[11px] font-medium text-slate-500">Усього подій</div>
+              <div class="text-xl font-extrabold text-slate-900 tabular-nums mt-0.5">{summary.total}</div>
             </div>
-            <div class="bg-white rounded-xl p-3 shadow-sm border border-amber-200 text-center">
-              <div class="text-xs text-amber-700">Оновлено</div>
-              <div class="text-lg font-bold text-amber-600">{summary.updated}</div>
+            <div class="bg-white rounded-2xl p-3.5 shadow-sm border border-amber-200/80 bg-gradient-to-br from-white to-amber-50/40">
+              <div class="text-[11px] font-medium text-amber-700">Оновлено</div>
+              <div class="text-xl font-extrabold text-amber-600 tabular-nums mt-0.5">{summary.updated}</div>
             </div>
-            <div class="bg-white rounded-xl p-3 shadow-sm border border-rose-200 text-center">
-              <div class="text-xs text-rose-700">Видалено</div>
-              <div class="text-lg font-bold text-rose-600">{summary.deleted}</div>
+            <div class="bg-white rounded-2xl p-3.5 shadow-sm border border-rose-200/80 bg-gradient-to-br from-white to-rose-50/40">
+              <div class="text-[11px] font-medium text-rose-700">Видалено</div>
+              <div class="text-xl font-extrabold text-rose-600 tabular-nums mt-0.5">{summary.deleted}</div>
             </div>
           </div>
 
-          {/* Фільтри */}
-          <div class="bg-white rounded-xl p-4 shadow-sm border border-slate-200 space-y-3">
-            <div class="flex flex-wrap gap-2">
-              {[
-                { id: "ALL", label: "Всі" },
-                { id: "UPDATED", label: "✏️ Оновлені" },
-                { id: "DELETED", label: "🗑️ Видалені" }
-              ].map(btn => (
-                <button
-                  key={btn.id}
-                  onClick={() => resetPage(setAction)(btn.id)}
-                  class={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all ${
-                    action === btn.id ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-                  }`}
-                >
-                  {btn.label}
-                </button>
-              ))}
+          {/* Панель фільтрів */}
+          <div class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200/80 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="inline-flex p-1 bg-slate-100 rounded-xl gap-1">
+                {[
+                  { id: "ALL", label: "Всі" },
+                  { id: "UPDATED", label: "✏️ Оновлені" },
+                  { id: "DELETED", label: "🗑️ Видалені" }
+                ].map(btn => (
+                  <button
+                    key={btn.id}
+                    onClick={() => resetPage(setAction)(btn.id)}
+                    class={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${
+                      action === btn.id ? "bg-white text-slate-900 shadow-sm" : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    {btn.label}
+                  </button>
+                ))}
+              </div>
+              <button
+                onClick={handleExportCsv}
+                class="px-3.5 py-2 text-xs font-semibold rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 active:scale-[0.98] transition-all shadow-sm"
+              >
+                📥 Експорт CSV
+              </button>
             </div>
 
-            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-2">
               <select
                 value={farmId}
                 onChange={(e) => resetPage(setFarmId)(e.target.value)}
-                class="px-3 py-2 text-xs rounded-lg border border-slate-300 bg-white"
+                class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none"
               >
-                <option value="0">Усі ферми</option>
+                <option value="0">🏢 Усі ферми</option>
                 {FARMS.map(f => <option key={f.id} value={String(f.id)}>{f.name}</option>)}
               </select>
 
               <select
                 value={tableName}
                 onChange={(e) => resetPage(setTableName)(e.target.value)}
-                class="px-3 py-2 text-xs rounded-lg border border-slate-300 bg-white"
+                class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none"
               >
-                <option value="all">Усі таблиці</option>
+                <option value="all">🗂️ Усі таблиці</option>
                 {tables.map(t => <option key={t} value={t}>{t}</option>)}
               </select>
 
               <select
                 value={period}
                 onChange={(e) => resetPage(setPeriod)(e.target.value)}
-                class="px-3 py-2 text-xs rounded-lg border border-slate-300 bg-white"
+                class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none"
               >
-                <option value="1d">Останні 24 год</option>
-                <option value="7d">Останні 7 днів</option>
-                <option value="30d">Останні 30 днів</option>
-                <option value="all">Весь час</option>
+                <option value="1d">🕒 Останні 24 год</option>
+                <option value="7d">📅 Останні 7 днів</option>
+                <option value="30d">🗓️ Останні 30 днів</option>
+                <option value="all">♾️ Весь час</option>
               </select>
 
               <select
                 value={sort}
                 onChange={(e) => resetPage(setSort)(e.target.value)}
-                class="px-3 py-2 text-xs rounded-lg border border-slate-300 bg-white"
+                class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none"
               >
-                <option value="newest">Спочатку нові</option>
-                <option value="oldest">Спочатку старі</option>
-                <option value="table">За таблицею</option>
-                <option value="action">За дією</option>
+                <option value="newest">⬇️ Спочатку нові</option>
+                <option value="oldest">⬆️ Спочатку старі</option>
+                <option value="table">📑 За таблицею</option>
+                <option value="action">🏷️ За дією</option>
               </select>
             </div>
 
-            <div class="flex flex-col sm:flex-row gap-2">
+            <div class="relative">
               <input
                 type="text"
                 value={search}
                 onChange={(e) => resetPage(setSearch)(e.target.value)}
-                placeholder="Пошук по ID, користувачу або таблиці..."
-                class="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-300"
+                placeholder="🔍 Пошук по ID запису, користувачу або таблиці..."
+                class="w-full pl-3.5 pr-8 py-2.5 text-xs rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none"
               />
-              <button
-                onClick={handleExportCsv}
-                class="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
-              >
-                📥 Експорт CSV
-              </button>
+              {search && (
+                <button
+                  onClick={() => resetPage(setSearch)("")}
+                  class="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 text-xs font-bold"
+                >
+                  ✕
+                </button>
+              )}
             </div>
           </div>
 
-          {loading && <div class="p-6 text-center text-sm text-slate-500">Завантаження аудиту...</div>}
-          {error && <div class="p-4 bg-red-50 text-red-600 rounded-lg text-sm">{error}</div>}
+          {loading && <SkeletonRows count={3} />}
+          {error && <div class="p-4 bg-rose-50 text-rose-700 border border-rose-200 rounded-2xl text-xs font-medium">{error}</div>}
 
-          {!loading && items.length === 0 && (
-            <div class="bg-white rounded-xl p-8 text-center text-slate-500 text-sm border border-slate-200">
+          {!loading && !error && items.length === 0 && (
+            <div class="bg-white rounded-2xl p-10 text-center text-slate-500 text-xs border border-slate-200/80">
               Записів за обраними фільтрами не знайдено.
             </div>
           )}
@@ -286,43 +375,43 @@
                 const changedEntries = Object.entries(item.audit_changed_fields || {});
                 const isExpanded = expandedId === item.id;
                 return (
-                  <div key={item.id} class="bg-white rounded-xl p-4 shadow-sm border border-slate-200 space-y-2">
+                  <div key={item.id} class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200/80 space-y-3">
                     <div class="flex flex-wrap items-center justify-between gap-2">
-                      <div class="flex items-center gap-2">
-                        <span class={`px-2 py-0.5 text-[11px] font-bold rounded-full ${
-                          isDeleted ? "bg-rose-100 text-rose-700" : "bg-amber-100 text-amber-800"
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span class={`px-2.5 py-0.5 text-[11px] font-bold rounded-full ${
+                          isDeleted ? "bg-rose-50 text-rose-700 ring-1 ring-rose-600/20" : "bg-amber-50 text-amber-800 ring-1 ring-amber-600/20"
                         }`}>
-                          {isDeleted ? "ВИДАЛЕНО" : "ОНОВЛЕНО"}
+                          {isDeleted ? "🗑️ ВИДАЛЕНО" : "✏️ ОНОВЛЕНО"}
                         </span>
-                        <span class="font-mono text-xs font-bold text-slate-800">{item.table_name}</span>
-                        <span class="font-mono text-xs text-slate-500">({pkText})</span>
+                        <span class="font-mono text-xs font-bold text-slate-900 bg-slate-100 px-2 py-0.5 rounded-md">{item.table_name}</span>
+                        <span class="font-mono text-xs text-slate-500">{pkText}</span>
                       </div>
-                      <span class="text-xs text-slate-500">
+                      <span class="text-[11px] font-medium text-slate-400 tabular-nums">
                         {(item.audit_changed_at || "").slice(0, 19).replace("T", " ")}
                       </span>
                     </div>
 
                     <div class="text-xs text-slate-600 flex flex-wrap gap-3">
-                      <span>🏢 {item.farm_label}</span>
-                      <span>👤 {item.audit_changed_by || "Невідомо"}</span>
+                      <span class="inline-flex items-center gap-1">🏢 <strong class="font-medium text-slate-800">{item.farm_label}</strong></span>
+                      <span class="inline-flex items-center gap-1">👤 <strong class="font-medium text-slate-800">{item.audit_changed_by || "Невідомо"}</strong></span>
                     </div>
 
                     {!isDeleted && changedEntries.length > 0 && (
-                      <div class="overflow-x-auto border border-slate-200 rounded-lg">
+                      <div class="overflow-x-auto border border-slate-200 rounded-xl">
                         <table class="w-full text-xs text-left">
-                          <thead class="bg-slate-50 text-slate-600">
+                          <thead class="bg-slate-50 text-slate-500 text-[11px] uppercase">
                             <tr>
-                              <th class="p-2 border-b">Поле</th>
-                              <th class="p-2 border-b">Було</th>
-                              <th class="p-2 border-b">Стало</th>
+                              <th class="px-3 py-2 border-b border-slate-200">Поле</th>
+                              <th class="px-3 py-2 border-b border-slate-200">Було</th>
+                              <th class="px-3 py-2 border-b border-slate-200">Стало</th>
                             </tr>
                           </thead>
                           <tbody class="divide-y divide-slate-100">
                             {changedEntries.map(([col, ch]) => (
-                              <tr key={col}>
-                                <td class="p-2 font-mono font-medium text-slate-800">{col}</td>
-                                <td class="p-2 text-rose-600 break-all">{String(ch.old ?? "null")}</td>
-                                <td class="p-2 text-emerald-700 break-all">{String(ch.new ?? "null")}</td>
+                              <tr key={col} class="hover:bg-slate-50/70">
+                                <td class="px-3 py-2 font-mono font-semibold text-slate-800">{col}</td>
+                                <td class="px-3 py-2 text-rose-600 break-all bg-rose-50/30">{String(ch.old ?? "null")}</td>
+                                <td class="px-3 py-2 text-emerald-700 break-all bg-emerald-50/30 font-medium">{String(ch.new ?? "null")}</td>
                               </tr>
                             ))}
                           </tbody>
@@ -330,15 +419,15 @@
                       </div>
                     )}
 
-                    <div>
+                    <div class="pt-1">
                       <button
                         onClick={() => setExpandedId(isExpanded ? null : item.id)}
-                        class="text-xs text-blue-600 hover:underline font-medium"
+                        class="text-xs text-blue-600 hover:text-blue-800 font-semibold inline-flex items-center gap-1"
                       >
-                        {isExpanded ? "Сховати повний запис" : "Показати повний запис (JSON)"}
+                        {isExpanded ? "▲ Сховати повний запис" : "▼ Показати повний запис (JSON)"}
                       </button>
                       {isExpanded && (
-                        <pre class="mt-2 p-3 bg-slate-900 text-slate-100 rounded-lg text-[11px] overflow-x-auto">
+                        <pre class="mt-2 p-3.5 bg-slate-900 text-slate-100 rounded-xl text-[11px] overflow-x-auto leading-relaxed">
                           {JSON.stringify(item.record_snapshot, null, 2)}
                         </pre>
                       )}
@@ -351,17 +440,17 @@
                 <button
                   disabled={offset === 0}
                   onClick={() => setOffset(Math.max(0, offset - limit))}
-                  class="px-3 py-1.5 text-xs rounded-lg border border-slate-300 bg-white disabled:opacity-40"
+                  class="px-4 py-2 text-xs font-semibold rounded-xl border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 shadow-sm"
                 >
                   ⬅️ Попередня
                 </button>
-                <span class="text-xs text-slate-600">
-                  Показано {offset + 1}–{Math.min(offset + limit, total)} з {total}
+                <span class="text-xs font-medium text-slate-600 tabular-nums">
+                  {offset + 1}–{Math.min(offset + limit, total)} з {total}
                 </span>
                 <button
                   disabled={offset + limit >= total}
                   onClick={() => setOffset(offset + limit)}
-                  class="px-3 py-1.5 text-xs rounded-lg border border-slate-300 bg-white disabled:opacity-40"
+                  class="px-4 py-2 text-xs font-semibold rounded-xl border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 shadow-sm"
                 >
                   Наступна ➡️
                 </button>
@@ -372,7 +461,7 @@
       );
     }
 
-    function UserCreateFeedbackPanel({ initData, onCreated }) {
+    function UserCreateFeedbackPanel({ initData, onGoMyFeedbacks }) {
       const [fbType, setFbType] = useState("complaint");
       const [text, setText] = useState("");
       const [submitting, setSubmitting] = useState(false);
@@ -398,8 +487,7 @@
           }
           const data = await res.json();
           setText("");
-          setMsg({ type: "ok", text: `Звернення #${data.id} успішно надіслано!` });
-          if (onCreated) onCreated();
+          setMsg({ type: "ok", text: `Звернення #${data.id} успішно надіслано адміністраторам!` });
         } catch (err) {
           setMsg({ type: "err", text: err.message || "Помилка відправки" });
         } finally {
@@ -409,72 +497,87 @@
 
       if (!initData) {
         return (
-          <div class="bg-white rounded-xl p-6 text-center text-sm text-amber-700 border border-amber-200">
+          <div class="bg-white rounded-2xl p-8 text-center text-xs text-amber-800 border border-amber-200 shadow-sm animate-fade-up">
             Відкрийте Mini App через кнопку в Telegram-боті, щоб подавати звернення.
           </div>
         );
       }
 
       return (
-        <form onSubmit={handleSubmit} class="bg-white rounded-xl p-4 shadow-sm border border-slate-200 space-y-4">
+        <form onSubmit={handleSubmit} class="bg-white rounded-2xl p-5 shadow-sm border border-slate-200/80 space-y-4 animate-fade-up">
           <div>
-            <label class="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2">Тип звернення</label>
-            <div class="grid grid-cols-2 gap-2">
+            <h2 class="text-sm font-bold text-slate-900">Нове звернення</h2>
+            <p class="text-xs text-slate-500 mt-0.5">Повідомлення миттєво отримають адміністратори в Telegram</p>
+          </div>
+
+          <div>
+            <label class="block text-[11px] font-semibold text-slate-500 uppercase tracking-wider mb-2">Категорія</label>
+            <div class="grid grid-cols-2 gap-2.5">
               <button
                 type="button"
                 onClick={() => setFbType("complaint")}
-                class={`px-3 py-2 text-xs font-medium rounded-lg border transition-all ${
-                  fbType === "complaint" ? "bg-rose-600 text-white border-rose-600" : "bg-slate-50 text-slate-700 border-slate-300"
+                class={`p-3 text-xs font-semibold rounded-xl border text-left transition-all ${
+                  fbType === "complaint"
+                    ? "bg-rose-50 text-rose-700 border-rose-500 ring-1 ring-rose-500"
+                    : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
                 }`}
               >
-                ⚠️ Скарга
+                <div class="text-base mb-1">⚠️</div>
+                Скарга / Проблема
               </button>
               <button
                 type="button"
                 onClick={() => setFbType("suggestion")}
-                class={`px-3 py-2 text-xs font-medium rounded-lg border transition-all ${
-                  fbType === "suggestion" ? "bg-blue-600 text-white border-blue-600" : "bg-slate-50 text-slate-700 border-slate-300"
+                class={`p-3 text-xs font-semibold rounded-xl border text-left transition-all ${
+                  fbType === "suggestion"
+                    ? "bg-blue-50 text-blue-700 border-blue-500 ring-1 ring-blue-500"
+                    : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
                 }`}
               >
-                💡 Пропозиція / Зауваження
+                <div class="text-base mb-1">💡</div>
+                Пропозиція / Зауваження
               </button>
             </div>
           </div>
 
           <div>
-            <label class="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2">Текст повідомлення</label>
+            <div class="flex justify-between items-center mb-1.5">
+              <label class="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">Опис</label>
+              <span class="text-[11px] text-slate-400 tabular-nums">{text.length} симв.</span>
+            </div>
             <textarea
               rows="5"
               value={text}
               onChange={(e) => setText(e.target.value)}
-              placeholder="Опишіть проблему, скаргу або пропозицію..."
-              class="w-full p-3 text-sm rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+              placeholder="Детально опишіть ситуацію, ферму або вашу ідею..."
+              class="w-full p-3.5 text-sm rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none transition-all"
               required
             />
           </div>
 
           {msg && (
-            <div class={`p-3 rounded-lg text-xs font-medium ${msg.type === "ok" ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}>
-              {msg.text}
+            <div class={`p-3.5 rounded-xl text-xs font-medium flex items-center justify-between gap-2 ${
+              msg.type === "ok" ? "bg-emerald-50 text-emerald-800 border border-emerald-200" : "bg-rose-50 text-rose-700 border border-rose-200"
+            }`}>
+              <span>{msg.text}</span>
+              {msg.type === "ok" && onGoMyFeedbacks && (
+                <button type="button" onClick={onGoMyFeedbacks} class="underline font-bold shrink-0">
+                  Переглянути →
+                </button>
+              )}
             </div>
           )}
 
           <button
             type="submit"
             disabled={submitting || !text.trim()}
-            class="w-full py-2.5 px-4 text-xs font-semibold rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+            class="w-full py-3 px-4 text-xs font-bold rounded-xl bg-blue-600 text-white hover:bg-blue-700 active:scale-[0.99] disabled:opacity-50 shadow-sm transition-all"
           >
-            {submitting ? "Відправка..." : "📩 Надіслати звернення"}
+            {submitting ? "Надсилання..." : "📩 Надіслати звернення"}
           </button>
         </form>
       );
     }
-
-    const FB_STATUS_LABEL = {
-      new: { text: "Нове", cls: "bg-blue-100 text-blue-700" },
-      in_progress: { text: "В роботі", cls: "bg-amber-100 text-amber-800" },
-      resolved: { text: "Вирішено", cls: "bg-emerald-100 text-emerald-700" },
-    };
 
     function UserMyFeedbacksPanel({ initData }) {
       const [filterType, setFilterType] = useState("all");
@@ -522,7 +625,7 @@
 
       if (!initData) {
         return (
-          <div class="bg-white rounded-xl p-6 text-center text-sm text-amber-700 border border-amber-200">
+          <div class="bg-white rounded-2xl p-8 text-center text-xs text-amber-800 border border-amber-200 shadow-sm animate-fade-up">
             Відкрийте Mini App через кнопку в Telegram-боті, щоб переглядати свої звернення.
           </div>
         );
@@ -532,35 +635,47 @@
         const fb = detail.feedback;
         const st = FB_STATUS_LABEL[fb.status] || { text: fb.status, cls: "bg-slate-100 text-slate-700" };
         return (
-          <div class="bg-white rounded-xl p-4 shadow-sm border border-slate-200 space-y-3">
-            <div class="flex items-center justify-between">
-              <button onClick={() => { setSelectedId(null); setDetail(null); }} class="text-xs text-blue-600 font-semibold">
+          <div class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200/80 space-y-3 animate-fade-up">
+            <div class="flex items-center justify-between pb-2 border-b border-slate-100">
+              <button onClick={() => { setSelectedId(null); setDetail(null); }} class="text-xs text-blue-600 hover:text-blue-800 font-semibold">
                 ⬅️ Назад до списку
               </button>
-              <span class={`px-2 py-0.5 text-[11px] font-bold rounded-full ${st.cls}`}>{st.text}</span>
+              <span class={`px-2.5 py-0.5 text-[11px] font-bold rounded-full ${st.cls}`}>{st.text}</span>
             </div>
-            <div class="text-sm font-bold text-slate-800">
-              Звернення #{fb.id} ({fb.feedback_type === "complaint" ? "⚠️ Скарга" : "💡 Пропозиція"})
+
+            <div class="text-sm font-bold text-slate-900">
+              Звернення #{fb.id} • {fb.feedback_type === "complaint" ? "⚠️ Скарга" : "💡 Пропозиція"}
             </div>
-            <div class="space-y-2 max-h-80 overflow-y-auto border-t border-b border-slate-100 py-3">
-              {(detail.messages || []).map(m => (
-                <div key={m.id} class={`p-2.5 rounded-lg text-xs ${m.sender_role === "admin" ? "bg-blue-50 border border-blue-200" : "bg-slate-50 border border-slate-200"}`}>
-                  <div class="font-semibold text-slate-600 mb-1">
-                    {m.sender_role === "admin" ? "👑 Адміністратор" : "👤 Ви"} • {(m.created_at || "").slice(0, 16).replace("T", " ")}
+
+            <div class="space-y-2.5 max-h-80 overflow-y-auto py-2 px-1">
+              {(detail.messages || []).map(m => {
+                const isAdminMsg = m.sender_role === "admin";
+                return (
+                  <div key={m.id} class={`flex ${isAdminMsg ? "justify-start" : "justify-end"}`}>
+                    <div class={`max-w-[85%] p-3 rounded-2xl text-xs shadow-sm ${
+                      isAdminMsg
+                        ? "bg-slate-100 text-slate-800 rounded-tl-sm"
+                        : "bg-blue-600 text-white rounded-tr-sm"
+                    }`}>
+                      <div class={`text-[10px] font-semibold mb-1 ${isAdminMsg ? "text-slate-500" : "text-blue-100"}`}>
+                        {isAdminMsg ? "👑 Адміністратор" : "👤 Ви"} • {(m.created_at || "").slice(0, 16).replace("T", " ")}
+                      </div>
+                      <div class="whitespace-pre-wrap leading-relaxed">{m.text_content}</div>
+                    </div>
                   </div>
-                  <div class="text-slate-800 whitespace-pre-wrap">{m.text_content}</div>
-                </div>
-              ))}
+                );
+              })}
             </div>
-            <form onSubmit={handleAppend} class="flex gap-2">
+
+            <form onSubmit={handleAppend} class="flex gap-2 pt-2 border-t border-slate-100">
               <input
                 type="text"
                 value={appendText}
                 onChange={(e) => setAppendText(e.target.value)}
-                placeholder="Доповнити звернення..."
-                class="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-300"
+                placeholder="Написати доповнення..."
+                class="flex-1 px-3.5 py-2.5 text-xs rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none"
               />
-              <button type="submit" class="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 text-white">
+              <button type="submit" class="px-4 py-2.5 text-xs font-bold rounded-xl bg-blue-600 text-white hover:bg-blue-700">
                 Надіслати
               </button>
             </form>
@@ -569,42 +684,44 @@
       }
 
       return (
-        <div class="space-y-3">
-          <div class="flex gap-2 bg-white p-2 rounded-xl border border-slate-200">
+        <div class="space-y-3 animate-fade-up">
+          <div class="inline-flex w-full p-1 bg-slate-200/70 rounded-xl gap-1">
             {[{ id: "all", label: "Усі" }, { id: "in_progress", label: "В роботі" }, { id: "resolved", label: "Вирішені" }].map(f => (
               <button
                 key={f.id}
                 onClick={() => setFilterType(f.id)}
-                class={`flex-1 py-1.5 text-xs font-medium rounded-lg ${filterType === f.id ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700"}`}
+                class={`flex-1 py-2 text-xs font-semibold rounded-lg transition-all ${
+                  filterType === f.id ? "bg-white text-slate-900 shadow-sm" : "text-slate-600 hover:text-slate-900"
+                }`}
               >
                 {f.label}
               </button>
             ))}
           </div>
 
-          {loading && <div class="p-6 text-center text-xs text-slate-500">Завантаження...</div>}
+          {loading && <SkeletonRows count={3} />}
           {!loading && items.length === 0 && (
-            <div class="bg-white rounded-xl p-6 text-center text-xs text-slate-500 border border-slate-200">
-              Звернень поки немає.
+            <div class="bg-white rounded-2xl p-10 text-center text-xs text-slate-500 border border-slate-200/80">
+              У вас поки немає звернень у цій категорії.
             </div>
           )}
 
-          {items.map(fb => {
+          {!loading && items.map(fb => {
             const st = FB_STATUS_LABEL[fb.status] || { text: fb.status, cls: "bg-slate-100 text-slate-700" };
             return (
               <button
                 key={fb.id}
                 onClick={() => loadDetail(fb.id)}
-                class="w-full text-left bg-white rounded-xl p-3.5 shadow-sm border border-slate-200 hover:border-blue-400 transition-all space-y-1"
+                class="w-full text-left bg-white rounded-2xl p-4 shadow-sm border border-slate-200/80 hover:border-blue-400 transition-all space-y-1.5"
               >
-                <div class="flex items-center justify-between">
-                  <span class="text-xs font-bold text-slate-800">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-xs font-bold text-slate-900">
                     #{fb.id} • {fb.feedback_type === "complaint" ? "⚠️ Скарга" : "💡 Пропозиція"}
                   </span>
-                  <span class={`px-2 py-0.5 text-[11px] font-bold rounded-full ${st.cls}`}>{st.text}</span>
+                  <span class={`px-2.5 py-0.5 text-[11px] font-bold rounded-full ${st.cls}`}>{st.text}</span>
                 </div>
-                <div class="text-xs text-slate-600 truncate">{fb.text_content || "(медіа)"}</div>
-                <div class="text-[11px] text-slate-400">{(fb.created_at || "").slice(0, 16).replace("T", " ")}</div>
+                <div class="text-xs text-slate-600 line-clamp-2">{fb.text_content || "(медіа-вкладення)"}</div>
+                <div class="text-[11px] text-slate-400 tabular-nums">{(fb.created_at || "").slice(0, 16).replace("T", " ")}</div>
               </button>
             );
           })}
@@ -727,8 +844,8 @@
       };
 
       return (
-        <div class="space-y-4">
-          <div class="flex flex-wrap gap-1.5 bg-white p-1.5 rounded-xl shadow-sm border border-slate-200">
+        <div class="space-y-4 animate-fade-up">
+          <div class="flex overflow-x-auto no-scrollbar gap-1.5 bg-white p-1.5 rounded-2xl shadow-sm border border-slate-200/80">
             {[
               { id: "overview", label: "📊 Огляд" },
               { id: "audit", label: "🛡️ Аудит змін" },
@@ -739,8 +856,8 @@
               <button
                 key={t.id}
                 onClick={() => setSubTab(t.id)}
-                class={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${
-                  subTab === t.id ? "bg-slate-800 text-white" : "text-slate-600 hover:bg-slate-100"
+                class={`px-3.5 py-2 text-xs font-semibold rounded-xl whitespace-nowrap transition-all ${
+                  subTab === t.id ? "bg-slate-900 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
                 }`}
               >
                 {t.label}
@@ -748,21 +865,25 @@
             ))}
           </div>
 
+          {subTab === "overview" && !metrics && <SkeletonRows count={2} />}
           {subTab === "overview" && metrics && (
-            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               {[
-                { label: "Всього користувачів", val: metrics.total_users },
-                { label: "Адміністраторів", val: metrics.admins_count },
-                { label: "Активних за 24г", val: metrics.active_today },
-                { label: "Активних одержувачів", val: metrics.active_recipients },
-                { label: "Згенеровано звітів", val: metrics.total_reports },
-                { label: "Всього дій", val: metrics.total_interactions },
-                { label: "Всього звернень", val: metrics.total_feedbacks },
-                { label: "Нових звернень", val: metrics.new_feedbacks },
+                { label: "Всього користувачів", val: metrics.total_users, icon: "👥" },
+                { label: "Адміністраторів", val: metrics.admins_count, icon: "👑" },
+                { label: "Активних за 24г", val: metrics.active_today, icon: "🟢" },
+                { label: "Активних одержувачів", val: metrics.active_recipients, icon: "📬" },
+                { label: "Згенеровано звітів", val: metrics.total_reports, icon: "📊" },
+                { label: "Всього дій", val: metrics.total_interactions, icon: "⚡" },
+                { label: "Всього звернень", val: metrics.total_feedbacks, icon: "📩" },
+                { label: "Нових звернень", val: metrics.new_feedbacks, icon: "🔔" },
               ].map(m => (
-                <div key={m.label} class="bg-white rounded-xl p-3 shadow-sm border border-slate-200">
-                  <div class="text-[11px] text-slate-500">{m.label}</div>
-                  <div class="text-lg font-bold text-slate-900">{m.val ?? 0}</div>
+                <div key={m.label} class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200/80">
+                  <div class="flex items-center justify-between text-xs text-slate-500">
+                    <span>{m.label}</span>
+                    <span>{m.icon}</span>
+                  </div>
+                  <div class="text-2xl font-extrabold text-slate-900 tabular-nums mt-1">{m.val ?? 0}</div>
                 </div>
               ))}
             </div>
@@ -772,18 +893,18 @@
 
           {subTab === "feedbacks" && (
             fbSelected ? (
-              <div class="bg-white rounded-xl p-4 shadow-sm border border-slate-200 space-y-3">
-                <div class="flex items-center justify-between">
-                  <button onClick={() => { setFbSelected(null); loadFeedbacks(fbFilter); }} class="text-xs text-blue-600 font-semibold">
+              <div class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200/80 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                  <button onClick={() => { setFbSelected(null); loadFeedbacks(fbFilter); }} class="text-xs text-blue-600 hover:text-blue-800 font-semibold">
                     ⬅️ До списку звернень
                   </button>
-                  <div class="flex gap-1">
+                  <div class="flex gap-1.5">
                     {["new", "in_progress", "resolved"].map(st => (
                       <button
                         key={st}
                         onClick={() => setFbStatus(fbSelected.feedback.id, st)}
-                        class={`px-2 py-1 text-[11px] font-semibold rounded ${
-                          fbSelected.feedback.status === st ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700"
+                        class={`px-2.5 py-1 text-[11px] font-bold rounded-lg transition-all ${
+                          fbSelected.feedback.status === st ? "bg-blue-600 text-white shadow-sm" : "bg-slate-100 text-slate-700 hover:bg-slate-200"
                         }`}
                       >
                         {FB_STATUS_LABEL[st]?.text || st}
@@ -793,18 +914,20 @@
                 </div>
 
                 <div class="text-xs text-slate-700 space-y-1">
-                  <div class="font-bold text-sm">
+                  <div class="font-bold text-sm text-slate-900">
                     #{fbSelected.feedback.id} • {fbSelected.feedback.feedback_type === "complaint" ? "⚠️ Скарга" : "💡 Пропозиція"}
                   </div>
                   <div>
-                    👤 {fbSelected.feedback.first_name || ""} {fbSelected.feedback.username ? `(@${fbSelected.feedback.username})` : ""} (ID: {fbSelected.feedback.telegram_id})
+                    👤 <strong>{fbSelected.feedback.first_name || ""}</strong> {fbSelected.feedback.username ? `(@${fbSelected.feedback.username})` : ""} • ID: <code>{fbSelected.feedback.telegram_id}</code>
                   </div>
                 </div>
 
-                <div class="space-y-2 max-h-64 overflow-y-auto border-t border-b border-slate-100 py-2">
+                <div class="space-y-2 max-h-64 overflow-y-auto border-t border-b border-slate-100 py-3">
                   {(fbSelected.messages || []).map(m => (
-                    <div key={m.id} class={`p-2 rounded-lg text-xs ${m.sender_role === "admin" ? "bg-blue-50" : "bg-slate-50"}`}>
-                      <div class="font-semibold text-slate-500">{m.sender_role === "admin" ? "👑 Адмін" : "👤 Користувач"} • {(m.created_at || "").slice(0, 16).replace("T", " ")}</div>
+                    <div key={m.id} class={`p-3 rounded-xl text-xs ${m.sender_role === "admin" ? "bg-blue-50 border border-blue-100" : "bg-slate-50 border border-slate-100"}`}>
+                      <div class="font-semibold text-slate-500 text-[10px] mb-1">
+                        {m.sender_role === "admin" ? "👑 Адмін" : "👤 Користувач"} • {(m.created_at || "").slice(0, 16).replace("T", " ")}
+                      </div>
                       <div class="whitespace-pre-wrap text-slate-800">{m.text_content}</div>
                     </div>
                   ))}
@@ -816,16 +939,16 @@
                     value={fbReply}
                     onChange={(e) => setFbReply(e.target.value)}
                     placeholder="Відповісти користувачу в Telegram..."
-                    class="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-300"
+                    class="flex-1 px-3.5 py-2.5 text-xs rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none"
                   />
-                  <button type="submit" class="px-3 py-2 text-xs font-semibold rounded-lg bg-blue-600 text-white">Відповісти</button>
+                  <button type="submit" class="px-4 py-2.5 text-xs font-bold rounded-xl bg-blue-600 text-white hover:bg-blue-700">Відповісти</button>
                 </form>
 
                 <div class="pt-2 border-t border-slate-100 space-y-2">
-                  <div class="text-xs font-semibold text-slate-500">Внутрішні нотатки:</div>
+                  <div class="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">Внутрішні нотатки</div>
                   {(fbSelected.notes || []).map(n => (
-                    <div key={n.id} class="p-2 rounded bg-amber-50 text-xs text-amber-900">
-                      {n.note_text} <span class="text-[10px] text-amber-700">({(n.created_at || "").slice(0, 16).replace("T", " ")})</span>
+                    <div key={n.id} class="p-2.5 rounded-xl bg-amber-50 border border-amber-200/70 text-xs text-amber-900">
+                      {n.note_text} <span class="text-[10px] text-amber-700 ml-1">({(n.created_at || "").slice(0, 16).replace("T", " ")})</span>
                     </div>
                   ))}
                   <form onSubmit={sendFbNote} class="flex gap-2">
@@ -834,15 +957,15 @@
                       value={fbNote}
                       onChange={(e) => setFbNote(e.target.value)}
                       placeholder="Додати внутрішню нотатку..."
-                      class="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-300"
+                      class="flex-1 px-3.5 py-2.5 text-xs rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-amber-500 focus:outline-none"
                     />
-                    <button type="submit" class="px-3 py-2 text-xs font-semibold rounded-lg bg-amber-600 text-white">Нотатка</button>
+                    <button type="submit" class="px-4 py-2.5 text-xs font-bold rounded-xl bg-amber-600 text-white hover:bg-amber-700">Нотатка</button>
                   </form>
                 </div>
               </div>
             ) : (
               <div class="space-y-3">
-                <div class="flex flex-wrap gap-1.5 bg-white p-2 rounded-xl border border-slate-200">
+                <div class="flex flex-wrap gap-1.5 bg-white p-1.5 rounded-2xl border border-slate-200/80 shadow-sm">
                   {[
                     { id: "all", label: "Всі" },
                     { id: "new", label: "Нові" },
@@ -852,25 +975,30 @@
                     <button
                       key={f.id}
                       onClick={() => setFbFilter(f.id)}
-                      class={`px-3 py-1.5 text-xs font-medium rounded-lg ${fbFilter === f.id ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700"}`}
+                      class={`px-3 py-1.5 text-xs font-semibold rounded-xl ${fbFilter === f.id ? "bg-blue-600 text-white" : "text-slate-600 hover:bg-slate-100"}`}
                     >
                       {f.label}
                     </button>
                   ))}
                 </div>
+                {fbItems.length === 0 && (
+                  <div class="bg-white rounded-2xl p-8 text-center text-xs text-slate-500 border border-slate-200/80">
+                    Звернень у цій категорії немає.
+                  </div>
+                )}
                 {fbItems.map(fb => {
                   const st = FB_STATUS_LABEL[fb.status] || { text: fb.status, cls: "bg-slate-100 text-slate-700" };
                   return (
                     <button
                       key={fb.id}
                       onClick={() => loadFeedbackDetail(fb.id)}
-                      class="w-full text-left bg-white rounded-xl p-3.5 shadow-sm border border-slate-200 hover:border-blue-400 space-y-1"
+                      class="w-full text-left bg-white rounded-2xl p-4 shadow-sm border border-slate-200/80 hover:border-blue-400 transition-all space-y-1.5"
                     >
-                      <div class="flex items-center justify-between">
-                        <span class="text-xs font-bold text-slate-800">
-                          #{fb.id} • {fb.first_name || fb.telegram_id} ({fb.feedback_type === "complaint" ? "Скарга" : "Пропозиція"})
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="text-xs font-bold text-slate-900">
+                          #{fb.id} • {fb.first_name || fb.telegram_id} ({fb.feedback_type === "complaint" ? "⚠️ Скарга" : "💡 Пропозиція"})
                         </span>
-                        <span class={`px-2 py-0.5 text-[11px] font-bold rounded-full ${st.cls}`}>{st.text}</span>
+                        <span class={`px-2.5 py-0.5 text-[11px] font-bold rounded-full ${st.cls}`}>{st.text}</span>
                       </div>
                       <div class="text-xs text-slate-600 truncate">{fb.text_content || "(медіа)"}</div>
                     </button>
@@ -881,57 +1009,71 @@
           )}
 
           {subTab === "users" && (
-            <div class="bg-white rounded-xl p-4 shadow-sm border border-slate-200 space-y-3">
+            <div class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200/80 space-y-3">
               <div class="space-y-2">
-                {users.map(u => (
-                  <div key={u.telegram_id} class="flex items-center justify-between p-2.5 rounded-lg border border-slate-200 text-xs">
-                    <div>
-                      <div class="font-bold text-slate-800">
-                        {u.role === "admin" ? "👑" : "👤"} {u.first_name} {u.username ? `(@${u.username})` : ""}
+                {users.map(u => {
+                  const initials = (u.first_name || "U").slice(0, 1).toUpperCase();
+                  return (
+                    <div key={u.telegram_id} class="flex items-center justify-between gap-2 p-3 rounded-xl border border-slate-200/80 bg-slate-50/50 text-xs">
+                      <div class="flex items-center gap-3 min-w-0">
+                        <div class={`w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm shrink-0 ${
+                          u.role === "admin" ? "bg-amber-100 text-amber-800" : "bg-blue-100 text-blue-700"
+                        }`}>
+                          {initials}
+                        </div>
+                        <div class="min-w-0">
+                          <div class="font-bold text-slate-900 truncate">
+                            {u.role === "admin" ? "👑 " : ""}{u.first_name} {u.username ? `(@${u.username})` : ""}
+                          </div>
+                          <div class="text-[11px] text-slate-500 tabular-nums">ID: {u.telegram_id} • Звітів: {u.reports_generated_count}</div>
+                        </div>
                       </div>
-                      <div class="text-slate-500">ID: {u.telegram_id} • Звітів: {u.reports_generated_count}</div>
+                      <button
+                        onClick={() => toggleRole(u)}
+                        class={`px-3 py-1.5 rounded-xl font-semibold shrink-0 transition-all ${
+                          u.role === "admin" ? "bg-rose-50 text-rose-700 hover:bg-rose-100" : "bg-blue-50 text-blue-700 hover:bg-blue-100"
+                        }`}
+                      >
+                        {u.role === "admin" ? "Зняти Admin" : "Дати Admin"}
+                      </button>
                     </div>
-                    <button
-                      onClick={() => toggleRole(u)}
-                      class={`px-3 py-1.5 rounded-lg font-semibold ${
-                        u.role === "admin" ? "bg-rose-100 text-rose-700" : "bg-blue-100 text-blue-700"
-                      }`}
-                    >
-                      {u.role === "admin" ? "Зробити Viewer" : "Зробити Admin"}
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
               <div class="flex justify-between items-center pt-2 text-xs">
-                <button disabled={usersOffset === 0} onClick={() => setUsersOffset(Math.max(0, usersOffset - 15))} class="px-3 py-1.5 border rounded-lg disabled:opacity-40">⬅️ Назад</button>
-                <span>Всього: {usersTotal}</span>
-                <button disabled={usersOffset + 15 >= usersTotal} onClick={() => setUsersOffset(usersOffset + 15)} class="px-3 py-1.5 border rounded-lg disabled:opacity-40">Далі ➡️</button>
+                <button disabled={usersOffset === 0} onClick={() => setUsersOffset(Math.max(0, usersOffset - 15))} class="px-3.5 py-2 border border-slate-200 rounded-xl disabled:opacity-40 font-semibold">⬅️ Назад</button>
+                <span class="text-slate-500 font-medium tabular-nums">Всього: {usersTotal}</span>
+                <button disabled={usersOffset + 15 >= usersTotal} onClick={() => setUsersOffset(usersOffset + 15)} class="px-3.5 py-2 border border-slate-200 rounded-xl disabled:opacity-40 font-semibold">Далі ➡️</button>
               </div>
             </div>
           )}
 
           {subTab === "broadcast" && (
-            <form onSubmit={sendBroadcast} class="bg-white rounded-xl p-4 shadow-sm border border-slate-200 space-y-3">
+            <form onSubmit={sendBroadcast} class="bg-white rounded-2xl p-5 shadow-sm border border-slate-200/80 space-y-4">
               <div>
-                <label class="block text-xs font-semibold text-slate-500 uppercase mb-1">Аудиторія</label>
-                <select value={bcTarget} onChange={(e) => setBcTarget(e.target.value)} class="w-full px-3 py-2 text-xs rounded-lg border border-slate-300">
+                <h3 class="text-sm font-bold text-slate-900">Масова розсилка в Telegram</h3>
+                <p class="text-xs text-slate-500 mt-0.5">Повідомлення отримають усі активні користувачі обраної аудиторії</p>
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Аудиторія</label>
+                <select value={bcTarget} onChange={(e) => setBcTarget(e.target.value)} class="w-full px-3.5 py-2.5 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none">
                   <option value="all">🌐 Всім користувачам</option>
                   {FARMS.map(f => <option key={f.id} value={String(f.id)}>🏢 Тільки {f.name}</option>)}
                 </select>
               </div>
               <div>
-                <label class="block text-xs font-semibold text-slate-500 uppercase mb-1">Текст розсилки</label>
+                <label class="block text-[11px] font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Текст повідомлення</label>
                 <textarea
                   rows="5"
                   value={bcText}
                   onChange={(e) => setBcText(e.target.value)}
-                  placeholder="Введіть повідомлення для розсилки в Telegram..."
-                  class="w-full p-3 text-sm rounded-lg border border-slate-300"
+                  placeholder="Введіть текст розсилки..."
+                  class="w-full p-3.5 text-sm rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none"
                   required
                 />
               </div>
-              {bcStatus && <div class="p-3 rounded-lg bg-slate-50 text-xs font-medium">{bcStatus}</div>}
-              <button type="submit" disabled={bcSending || !bcText.trim()} class="w-full py-2.5 text-xs font-semibold rounded-lg bg-blue-600 text-white disabled:opacity-50">
+              {bcStatus && <div class="p-3.5 rounded-xl bg-slate-100 text-xs font-semibold text-slate-800">{bcStatus}</div>}
+              <button type="submit" disabled={bcSending || !bcText.trim()} class="w-full py-3 text-xs font-bold rounded-xl bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 shadow-sm">
                 {bcSending ? "Надсилання..." : "🚀 Надіслати розсилку"}
               </button>
             </form>
@@ -944,31 +1086,32 @@
       const initData = tg?.initData || "";
       const [activeTab, setActiveTab] = useState("reports");
       const [isAdmin, setIsAdmin] = useState(false);
+      const [tgUser, setTgUser] = useState(null);
       const [farmId, setFarmId] = useState(1);
       const [departments, setDepartments] = useState([]);
       const [selectedDept, setSelectedDept] = useState(null);
       const [includeBabyroom, setIncludeBabyroom] = useState(true);
       const [includeSows, setIncludeSows] = useState(true);
       const [reportData, setReportData] = useState([]);
-      const [loading, setLoading] = useState(false);
+      const [loadingDepts, setLoadingDepts] = useState(false);
+      const [loadingReport, setLoadingReport] = useState(false);
       const [error, setError] = useState(null);
 
-      // Перевірка прав адміністратора через Telegram initData
       useEffect(() => {
         if (!initData) return;
         const controller = new AbortController();
         fetchJson("/api/me", controller.signal, { "X-Telegram-Init-Data": initData })
           .then(data => {
             if (data?.is_admin) setIsAdmin(true);
+            if (data?.user) setTgUser(data.user);
           })
           .catch(() => {});
         return () => controller.abort();
       }, [initData]);
 
-      // Завантаження списку відділень при зміні ферми
       useEffect(() => {
         const controller = new AbortController();
-        setLoading(true);
+        setLoadingDepts(true);
         setSelectedDept(null);
         setReportData([]);
         setError(null);
@@ -987,18 +1130,17 @@
           })
           .finally(() => {
             if (!controller.signal.aborted) {
-              setLoading(false);
+              setLoadingDepts(false);
             }
           });
 
         return () => controller.abort();
       }, [farmId]);
 
-      // Завантаження звіту при зміні відділення або параметрів розрахунку
       useEffect(() => {
         if (!selectedDept) return;
         const controller = new AbortController();
-        setLoading(true);
+        setLoadingReport(true);
         setError(null);
 
         const url = `/api/report?farm_id=${farmId}&location_id=${selectedDept}&include_babyroom=${includeBabyroom}&include_sows=${includeSows}`;
@@ -1011,7 +1153,7 @@
           })
           .finally(() => {
             if (!controller.signal.aborted) {
-              setLoading(false);
+              setLoadingReport(false);
             }
           });
 
@@ -1023,229 +1165,287 @@
       const showSowCols = includeSows;
       const showTotalCols = showSowCols || showBabyroomCols;
 
+      const reportSummary = useMemo(() => {
+        if (!reportData.length) return null;
+        const totalLiveborn = reportData.reduce((acc, r) => acc + (r.liveborn || 0), 0);
+        const totalSows = reportData.reduce((acc, r) => acc + (r.sows || 0), 0);
+        const totalPigletDeaths = reportData.reduce((acc, r) => acc + (r.all_piglet_deaths ?? r.piglet_deaths ?? 0), 0);
+        const avgPerSow = totalSows > 0 ? totalLiveborn / totalSows : 0;
+        const deathPct = totalLiveborn > 0 ? (totalPigletDeaths / totalLiveborn) * 100 : 0;
+        return { totalLiveborn, totalSows, avgPerSow, deathPct };
+      }, [reportData]);
+
+      const navItems = [
+        { id: "reports", icon: "📊", label: "Звіти" },
+        { id: "new_feedback", icon: "📩", label: "Звернення" },
+        { id: "my_feedbacks", icon: "📁", label: "Мої запити" },
+        ...(isAdmin ? [{ id: "admin", icon: "🔐", label: "Адмін" }] : []),
+      ];
+
       return (
-        <div class="max-w-6xl mx-auto space-y-4">
-          <div class="flex flex-wrap gap-1.5 bg-white p-1.5 rounded-xl shadow-sm border border-slate-200">
-            <button
-              onClick={() => setActiveTab("reports")}
-              class={`flex-1 min-w-[120px] py-2 px-3 text-xs font-semibold rounded-lg transition-all ${
-                activeTab === "reports" ? "bg-blue-600 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
-              }`}
-            >
-              📊 Звіт по опоросах
-            </button>
-            <button
-              onClick={() => setActiveTab("new_feedback")}
-              class={`flex-1 min-w-[120px] py-2 px-3 text-xs font-semibold rounded-lg transition-all ${
-                activeTab === "new_feedback" ? "bg-blue-600 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
-              }`}
-            >
-              📩 Подати звернення
-            </button>
-            <button
-              onClick={() => setActiveTab("my_feedbacks")}
-              class={`flex-1 min-w-[120px] py-2 px-3 text-xs font-semibold rounded-lg transition-all ${
-                activeTab === "my_feedbacks" ? "bg-blue-600 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
-              }`}
-            >
-              📁 Мої звернення
-            </button>
-            {isAdmin && (
-              <button
-                onClick={() => setActiveTab("admin")}
-                class={`flex-1 min-w-[120px] py-2 px-3 text-xs font-semibold rounded-lg transition-all ${
-                  activeTab === "admin" ? "bg-slate-800 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100"
-                }`}
-              >
-                🔐 Адмін-панель
-              </button>
-            )}
-          </div>
+        <div class="min-h-screen">
+          {/* Верхній sticky header */}
+          <header class="sticky top-0 z-30 bg-white/90 backdrop-blur-md border-b border-slate-200/80">
+            <div class="max-w-6xl mx-auto px-3 sm:px-5 h-14 flex items-center justify-between gap-3">
+              <div class="flex items-center gap-2.5">
+                <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center font-extrabold text-sm shadow-sm">
+                  CF
+                </div>
+                <div>
+                  <div class="text-sm font-bold text-slate-900 leading-tight">CloudFarms</div>
+                  <div class="text-[10px] font-medium text-slate-500">Аналітика та звернення</div>
+                </div>
+              </div>
 
-          {activeTab === "new_feedback" ? (
-            <UserCreateFeedbackPanel initData={initData} onCreated={() => {}} />
-          ) : activeTab === "my_feedbacks" ? (
-            <UserMyFeedbacksPanel initData={initData} />
-          ) : activeTab === "admin" && isAdmin ? (
-            <AdminPanel initData={initData} />
-          ) : (
-          <>
-          {/* Вибір ферми */}
-          <div class="bg-white rounded-xl p-4 shadow-sm border border-slate-200">
-            <label class="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2">Ферма</label>
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              {FARMS.map(f => (
-                <button
-                  key={f.id}
-                  onClick={() => setFarmId(f.id)}
-                  class={`px-3 py-2 text-xs font-medium rounded-lg text-left transition-all ${
-                    farmId === f.id
-                      ? "bg-blue-600 text-white shadow-sm"
-                      : "bg-slate-100 hover:bg-slate-200 text-slate-800"
-                  }`}
-                >
-                  {f.name}
-                </button>
-              ))}
+              {/* Десктопна навігація */}
+              <nav class="hidden md:flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+                {navItems.map(n => (
+                  <button
+                    key={n.id}
+                    onClick={() => setActiveTab(n.id)}
+                    class={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-all ${
+                      activeTab === n.id
+                        ? (n.id === "admin" ? "bg-slate-900 text-white shadow-sm" : "bg-white text-slate-900 shadow-sm")
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    {n.icon} {n.label}
+                  </button>
+                ))}
+              </nav>
+
+              {tgUser && (
+                <div class="hidden sm:flex items-center gap-2 text-xs text-slate-600 bg-slate-100 px-2.5 py-1 rounded-full">
+                  <span>{isAdmin ? "👑" : "👤"}</span>
+                  <span class="font-medium truncate max-w-[120px]">{tgUser.first_name}</span>
+                </div>
+              )}
             </div>
-          </div>
+          </header>
 
-          {/* Вибір відділення та опція babyroom */}
-          {departments.length > 0 && (
-            <div class="bg-white rounded-xl p-4 shadow-sm border border-slate-200 space-y-3">
-              <div>
-                <label class="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2">Відділення опоросу</label>
-                <div class="flex flex-wrap gap-2">
-                  {departments.map(d => (
+          {/* Основний контент */}
+          <main class="max-w-6xl mx-auto p-3 sm:p-5 space-y-4">
+            {activeTab === "new_feedback" ? (
+              <UserCreateFeedbackPanel initData={initData} onGoMyFeedbacks={() => setActiveTab("my_feedbacks")} />
+            ) : activeTab === "my_feedbacks" ? (
+              <UserMyFeedbacksPanel initData={initData} />
+            ) : activeTab === "admin" && isAdmin ? (
+              <AdminPanel initData={initData} />
+            ) : (
+              <div class="space-y-4 animate-fade-up">
+                {/* Вибір ферми */}
+                <div class="grid grid-cols-3 gap-2">
+                  {FARMS.map(f => (
                     <button
-                      key={d.id}
-                      onClick={() => setSelectedDept(d.id)}
-                      class={`px-3 py-1.5 text-xs font-medium rounded-md border transition-all ${
-                        selectedDept === d.id
-                          ? "bg-blue-600 text-white border-blue-600"
-                          : "border-slate-300 text-slate-700 hover:bg-slate-100"
+                      key={f.id}
+                      onClick={() => setFarmId(f.id)}
+                      class={`p-3 rounded-2xl text-left border transition-all ${
+                        farmId === f.id
+                          ? "bg-blue-600 text-white border-blue-600 shadow-md shadow-blue-600/15"
+                          : "bg-white hover:bg-slate-50 text-slate-800 border-slate-200/80 shadow-sm"
                       }`}
                     >
-                      {d.locationnumber || d.name}
+                      <div class="text-xs font-bold">{f.short}</div>
+                      <div class={`text-[10px] mt-0.5 truncate ${farmId === f.id ? "text-blue-100" : "text-slate-500"}`}>{f.city}</div>
                     </button>
                   ))}
                 </div>
-              </div>
 
-              {/* Опціональна галочка babyroom (тільки для 1 ферми) */}
-              {isFarm1 && (
-                <div class="pt-2 border-t border-slate-100 flex items-center justify-between">
-                  <label htmlFor="br-checkbox" class="text-xs font-medium text-slate-700 cursor-pointer flex items-center gap-2">
-                    <input
-                      id="br-checkbox"
-                      type="checkbox"
-                      checked={includeBabyroom}
-                      onChange={(e) => setIncludeBabyroom(e.target.checked)}
-                      class="w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500"
+                {/* Відділення та параметри */}
+                <div class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200/80 space-y-3">
+                  <div>
+                    <label class="block text-[11px] font-semibold text-slate-500 uppercase tracking-wider mb-2">Відділення опоросу</label>
+                    {loadingDepts ? (
+                      <div class="flex gap-2 animate-pulse">
+                        <div class="h-8 w-20 bg-slate-200 rounded-xl"></div>
+                        <div class="h-8 w-20 bg-slate-200 rounded-xl"></div>
+                        <div class="h-8 w-20 bg-slate-200 rounded-xl"></div>
+                      </div>
+                    ) : departments.length > 0 ? (
+                      <div class="flex overflow-x-auto no-scrollbar gap-2 pb-1">
+                        {departments.map(d => (
+                          <button
+                            key={d.id}
+                            onClick={() => setSelectedDept(d.id)}
+                            class={`px-3.5 py-2 text-xs font-semibold rounded-xl border shrink-0 transition-all ${
+                              selectedDept === d.id
+                                ? "bg-slate-900 text-white border-slate-900 shadow-sm"
+                                : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                            }`}
+                          >
+                            {d.locationnumber || d.name}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <div class="text-xs text-slate-400">Відділень не знайдено</div>
+                    )}
+                  </div>
+
+                  <div class="pt-2 border-t border-slate-100 divide-y divide-slate-100">
+                    {isFarm1 && (
+                      <ToggleSwitch
+                        id="br-checkbox"
+                        checked={includeBabyroom}
+                        onChange={setIncludeBabyroom}
+                        label="Враховувати babyroom"
+                        hint="Бейбірум та загальний підсумок по поросятах"
+                      />
+                    )}
+                    <ToggleSwitch
+                      id="sows-checkbox"
+                      checked={includeSows}
+                      onChange={setIncludeSows}
+                      label="Враховувати падіж свиноматок"
+                      hint="Колонки падежу СМ та загальний підсумок"
                     />
-                    <span>Враховувати <strong>babyroom</strong> (бейбірум та загальний підсумок)</span>
-                  </label>
+                  </div>
                 </div>
-              )}
-              <div class="pt-2 border-t border-slate-100 flex items-center justify-between">
-                <label htmlFor="sows-checkbox" class="text-xs font-medium text-slate-700 cursor-pointer flex items-center gap-2">
-                  <input
-                    id="sows-checkbox"
-                    type="checkbox"
-                    checked={includeSows}
-                    onChange={(e) => setIncludeSows(e.target.checked)}
-                    class="w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500"
-                  />
-                  <span>Враховувати падіж <strong>свиноматок</strong> (падіж СМ та загальний підсумок)</span>
-                </label>
+
+                {/* KPI-картки по звіту */}
+                {!loadingReport && reportSummary && (
+                  <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    <div class="bg-white rounded-2xl p-3.5 shadow-sm border border-slate-200/80">
+                      <div class="text-[11px] font-medium text-slate-500">Всього поросят</div>
+                      <div class="text-xl font-extrabold text-blue-600 tabular-nums mt-0.5">{reportSummary.totalLiveborn}</div>
+                    </div>
+                    <div class="bg-white rounded-2xl p-3.5 shadow-sm border border-slate-200/80">
+                      <div class="text-[11px] font-medium text-slate-500">Всього СМ</div>
+                      <div class="text-xl font-extrabold text-slate-900 tabular-nums mt-0.5">{reportSummary.totalSows}</div>
+                    </div>
+                    <div class="bg-white rounded-2xl p-3.5 shadow-sm border border-slate-200/80">
+                      <div class="text-[11px] font-medium text-slate-500">Середньо на СМ</div>
+                      <div class="text-xl font-extrabold text-emerald-600 tabular-nums mt-0.5">{reportSummary.avgPerSow.toFixed(2)}</div>
+                    </div>
+                    <div class="bg-white rounded-2xl p-3.5 shadow-sm border border-slate-200/80">
+                      <div class="text-[11px] font-medium text-slate-500">Падіж поросят</div>
+                      <div class="text-xl font-extrabold text-rose-600 tabular-nums mt-0.5">{reportSummary.deathPct.toFixed(2)}%</div>
+                    </div>
+                  </div>
+                )}
+
+                {loadingReport && <SkeletonRows count={2} />}
+                {error && <div class="p-4 bg-rose-50 text-rose-700 border border-rose-200 rounded-2xl text-xs font-medium">{error}</div>}
+
+                {/* Таблиця звіту */}
+                {!loadingReport && reportData.length > 0 && (
+                  <div class="bg-white rounded-2xl shadow-sm border border-slate-200/80 overflow-hidden">
+                    <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
+                      <div class="text-xs font-bold text-slate-800">Деталізація по періодах</div>
+                      <a
+                        href={`/api/report/image?farm_id=${farmId}&location_id=${selectedDept}&include_babyroom=${includeBabyroom}&include_sows=${includeSows}`}
+                        target="_blank"
+                        download={`report_${farmId}_${selectedDept}.png`}
+                        class="px-3 py-1.5 text-xs font-semibold rounded-xl bg-slate-900 text-white hover:bg-slate-800 transition-all shadow-sm"
+                      >
+                        🖼️ Завантажити PNG
+                      </a>
+                    </div>
+                    <div class="overflow-x-auto max-h-[65vh]">
+                      <table class="report-table w-full text-xs text-center border-collapse text-slate-700 tabular-nums">
+                        <thead>
+                          <tr class="bg-slate-900 text-white">
+                            <th class="p-3 font-bold sticky-col border-r border-slate-700">З</th>
+                            <th class="p-3 font-bold border-r border-slate-700">До</th>
+                            <th class="p-3 font-bold border-r border-slate-700">Днів</th>
+                            <th class="p-3 font-bold border-r border-slate-700">Поросят</th>
+                            <th class="p-3 font-bold border-r border-slate-700">СМ</th>
+                            <th class="p-3 font-bold border-r border-slate-700">На СМ</th>
+                            <th class="p-3 font-bold border-r border-slate-700">Падіж пор.</th>
+                            <th class="p-3 font-bold border-r border-slate-700">% П</th>
+                            {showSowCols && (
+                              <>
+                                <th class="p-3 font-bold border-r border-slate-700">Падіж СМ</th>
+                                <th class="p-3 font-bold border-r border-slate-700">% СМ</th>
+                              </>
+                            )}
+                            {showBabyroomCols && (
+                              <>
+                                <th class="p-3 font-bold border-r border-slate-700">BR</th>
+                                <th class="p-3 font-bold border-r border-slate-700">% BR</th>
+                                <th class="p-3 font-bold border-r border-slate-700">Падіж пор. заг.</th>
+                                <th class="p-3 font-bold border-r border-slate-700">% пор. заг.</th>
+                              </>
+                            )}
+                            {showTotalCols && (
+                              <>
+                                <th class="p-3 font-bold border-r border-slate-700">Всього пад.</th>
+                                <th class="p-3 font-bold">% Всього</th>
+                              </>
+                            )}
+                          </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100">
+                          {reportData.map((row, idx) => (
+                            <tr key={idx} class={`${row.is_current ? "bg-blue-50/80 is-current-row" : (idx % 2 === 0 ? "bg-white" : "bg-slate-50/40")} hover:bg-blue-50/40 transition-colors`}>
+                              <td class="p-2.5 font-semibold sticky-col border-r border-slate-200 text-slate-900">
+                                {row.start_date}
+                                {row.is_current && <span class="ml-1.5 inline-block w-1.5 h-1.5 rounded-full bg-blue-600 align-middle"></span>}
+                              </td>
+                              <td class="p-2.5 border-r border-slate-100">{row.end_date}</td>
+                              <td class="p-2.5 border-r border-slate-100">{row.days}</td>
+                              <td class="p-2.5 font-bold text-blue-600 border-r border-slate-100">{row.liveborn}</td>
+                              <td class="p-2.5 border-r border-slate-100">{row.sows}</td>
+                              <td class="p-2.5 font-medium border-r border-slate-100">{row.per_sow.toFixed(2)}</td>
+                              <td class="p-2.5 text-rose-600 font-medium border-r border-slate-100">{row.piglet_deaths}</td>
+                              <td class="p-2.5 border-r border-slate-100">{row.piglet_death_pct.toFixed(2)}%</td>
+                              {showSowCols && (
+                                <>
+                                  <td class="p-2.5 text-rose-600 border-r border-slate-100">{row.sow_deaths}</td>
+                                  <td class="p-2.5 border-r border-slate-100">{row.sow_death_pct.toFixed(2)}%</td>
+                                </>
+                              )}
+                              {showBabyroomCols && (
+                                <>
+                                  <td class="p-2.5 border-r border-slate-100">{row.br !== null ? row.br : "-"}</td>
+                                  <td class="p-2.5 border-r border-slate-100">{row.br_pct !== null ? `${row.br_pct.toFixed(2)}%` : "-"}</td>
+                                  <td class="p-2.5 font-semibold text-rose-600 border-r border-slate-100">{row.all_piglet_deaths}</td>
+                                  <td class="p-2.5 font-semibold border-r border-slate-100">{row.all_piglet_death_pct.toFixed(2)}%</td>
+                                </>
+                              )}
+                              {showTotalCols && (
+                                <>
+                                  <td class="p-2.5 font-semibold text-rose-600 border-r border-slate-100">{row.total_all_deaths}</td>
+                                  <td class="p-2.5 font-semibold">{row.total_all_pct.toFixed(2)}%</td>
+                                </>
+                              )}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {!loadingReport && reportData.length === 0 && selectedDept && (
+                  <div class="bg-white rounded-2xl p-10 text-center text-slate-500 text-xs border border-slate-200/80">
+                    Даних по опоросах для обраного відділення не знайдено.
+                  </div>
+                )}
               </div>
-            </div>
-          )}
+            )}
+          </main>
 
-          {/* Індикатор завантаження / помилки */}
-          {loading && (
-            <div class="p-8 text-center text-sm text-slate-500">Завантаження розрахунку...</div>
-          )}
-
-          {error && (
-            <div class="p-4 bg-red-50 text-red-600 rounded-lg text-sm">{error}</div>
-          )}
-
-          {/* Таблиця звітів */}
-          {!loading && reportData.length > 0 && (
-            <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
-              <div class="p-3 border-b border-slate-200 flex justify-end">
-                <a
-                  href={`/api/report/image?farm_id=${farmId}&location_id=${selectedDept}&include_babyroom=${includeBabyroom}&include_sows=${includeSows}`}
-                  target="_blank"
-                  download={`report_${farmId}_${selectedDept}.png`}
-                  class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-white hover:bg-slate-700"
+          {/* Мобільна нижня навігація (Tab Bar) */}
+          <nav class="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200/80 px-2 py-1.5 flex justify-around">
+            {navItems.map(n => {
+              const active = activeTab === n.id;
+              return (
+                <button
+                  key={n.id}
+                  onClick={() => setActiveTab(n.id)}
+                  class={`flex flex-col items-center justify-center py-1 px-3 rounded-xl transition-all ${
+                    active
+                      ? (n.id === "admin" ? "text-slate-900 font-bold" : "text-blue-600 font-bold")
+                      : "text-slate-500 font-medium"
+                  }`}
                 >
-                  🖼️ Завантажити PNG
-                </a>
-              </div>
-              <div class="overflow-x-auto">
-                <table class="report-table w-full text-xs text-center border-collapse text-slate-700">
-                  <thead>
-                    <tr class="bg-slate-800 border-b border-slate-700 text-white">
-                      <th class="p-2.5 font-bold sticky-col border-r border-slate-200">З</th>
-                      <th class="p-2.5 font-bold border-r border-slate-700">До</th>
-                      <th class="p-2.5 font-bold border-r border-slate-700">Днів</th>
-                      <th class="p-2.5 font-bold border-r border-slate-700">Поросят</th>
-                      <th class="p-2.5 font-bold border-r border-slate-700">СМ</th>
-                      <th class="p-2.5 font-bold border-r border-slate-700">На СМ</th>
-                      <th class="p-2.5 font-bold border-r border-slate-700">Падіж пор.</th>
-                      <th class="p-2.5 font-bold border-r border-slate-700">% П</th>
-                      {showSowCols && (
-                        <>
-                          <th class="p-2.5 font-bold border-r border-slate-700">Падіж СМ</th>
-                          <th class="p-2.5 font-bold border-r border-slate-700">% СМ</th>
-                        </>
-                      )}
-                      {showBabyroomCols && (
-                        <>
-                          <th class="p-2.5 font-bold border-r border-slate-700">BR</th>
-                          <th class="p-2.5 font-bold border-r border-slate-700">% BR</th>
-                          <th class="p-2.5 font-bold border-r border-slate-700">Падіж пор. заг.</th>
-                          <th class="p-2.5 font-bold border-r border-slate-700">% пор. заг.</th>
-                        </>
-                      )}
-                      {showTotalCols && (
-                        <>
-                          <th class="p-2.5 font-bold border-r border-slate-700">Всього пад.</th>
-                          <th class="p-2.5 font-bold">% Всього</th>
-                        </>
-                      )}
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-slate-200">
-                    {reportData.map((row, idx) => (
-                      <tr key={idx} class={`${row.is_current ? "bg-blue-50" : "bg-white"} hover:bg-slate-50 transition-colors`}>
-                        <td class="p-2.5 font-medium sticky-col border-r border-slate-200 text-slate-900">
-                          {row.start_date}
-                        </td>
-                        <td class="p-2.5 border-r border-slate-200">{row.end_date}</td>
-                        <td class="p-2.5 border-r border-slate-200">{row.days}</td>
-                        <td class="p-2.5 font-semibold text-blue-600 border-r border-slate-200">{row.liveborn}</td>
-                        <td class="p-2.5 border-r border-slate-200">{row.sows}</td>
-                        <td class="p-2.5 border-r border-slate-200">{row.per_sow.toFixed(2)}</td>
-                        <td class="p-2.5 text-red-600 border-r border-slate-200">{row.piglet_deaths}</td>
-                        <td class="p-2.5 border-r border-slate-200">{row.piglet_death_pct.toFixed(2)}%</td>
-                        {showSowCols && (
-                          <>
-                            <td class="p-2.5 text-red-600 border-r border-slate-200">{row.sow_deaths}</td>
-                            <td class="p-2.5 border-r border-slate-200">{row.sow_death_pct.toFixed(2)}%</td>
-                          </>
-                        )}
-                        {showBabyroomCols && (
-                          <>
-                            <td class="p-2.5 border-r border-slate-200">{row.br !== null ? row.br : "-"}</td>
-                            <td class="p-2.5 border-r border-slate-200">{row.br_pct !== null ? `${row.br_pct.toFixed(2)}%` : "-"}</td>
-                            <td class="p-2.5 font-semibold text-rose-600 border-r border-slate-200">{row.all_piglet_deaths}</td>
-                            <td class="p-2.5 font-semibold border-r border-slate-200">{row.all_piglet_death_pct.toFixed(2)}%</td>
-                          </>
-                        )}
-                        {showTotalCols && (
-                          <>
-                            <td class="p-2.5 font-semibold text-rose-600 border-r border-slate-200">{row.total_all_deaths}</td>
-                            <td class="p-2.5 font-semibold">{row.total_all_pct.toFixed(2)}%</td>
-                          </>
-                        )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {!loading && reportData.length === 0 && selectedDept && (
-            <div class="bg-white rounded-xl p-8 text-center text-slate-500 text-sm border border-slate-200">
-              Даних по опоросах для обраного відділення не знайдено.
-            </div>
-          )}
-          </>
-          )}
+                  <span class="text-lg leading-none">{n.icon}</span>
+                  <span class="text-[10px] mt-1">{n.label}</span>
+                </button>
+              );
+            })}
+          </nav>
         </div>
       );
     }
