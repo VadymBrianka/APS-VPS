@@ -225,6 +225,9 @@
       const [farmId, setFarmId] = useState("0");
       const [tableName, setTableName] = useState("all");
       const [period, setPeriod] = useState("7d");
+      const [useCustomRange, setUseCustomRange] = useState(false);
+      const [dateFrom, setDateFrom] = useState(() => new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10));
+      const [dateTo, setDateTo] = useState(() => new Date().toISOString().slice(0, 10));
       const [sort, setSort] = useState("newest");
       const [search, setSearch] = useState("");
       const [offset, setOffset] = useState(0);
@@ -277,6 +280,8 @@
           limit: String(limit),
           offset: String(offset),
         });
+        if (useCustomRange && dateFrom) params.set("date_from", dateFrom);
+        if (useCustomRange && dateTo) params.set("date_to", dateTo);
         fetchJson(`/api/audit/events?${params.toString()}`, controller.signal, authHeaders)
           .then(data => {
             setItems(data.items || []);
@@ -292,7 +297,7 @@
             if (!controller.signal.aborted) setLoading(false);
           });
         return () => controller.abort();
-      }, [action, farmId, tableName, period, sort, search, offset, initData]);
+      }, [action, farmId, tableName, period, useCustomRange, dateFrom, dateTo, sort, search, offset, initData]);
 
       const handleExportFile = async (ext) => {
         setExporting(true);
@@ -310,6 +315,8 @@
                 period,
                 sort,
                 search,
+                date_from: useCustomRange ? dateFrom : null,
+                date_to: useCustomRange ? dateTo : null,
               }),
             });
             if (!res.ok) {
@@ -329,6 +336,8 @@
             sort,
             search,
           });
+          if (useCustomRange && dateFrom) params.set("date_from", dateFrom);
+          if (useCustomRange && dateTo) params.set("date_to", dateTo);
           const endpoint = ext === "xlsx" ? "/api/audit/export/xlsx" : "/api/audit/export";
           const res = await fetch(`${endpoint}?${params.toString()}`, { headers: authHeaders });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -493,14 +502,23 @@
               </select>
 
               <select
-                value={period}
-                onChange={(e) => resetPage(setPeriod)(e.target.value)}
+                value={useCustomRange ? "custom" : period}
+                onChange={(e) => {
+                  setOffset(0);
+                  if (e.target.value === "custom") {
+                    setUseCustomRange(true);
+                  } else {
+                    setUseCustomRange(false);
+                    setPeriod(e.target.value);
+                  }
+                }}
                 class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none"
               >
                 <option value="1d">🕒 Останні 24 год</option>
                 <option value="7d">📅 Останні 7 днів</option>
                 <option value="30d">🗓️ Останні 30 днів</option>
                 <option value="all">♾️ Весь час</option>
+                <option value="custom">📅 Свій діапазон (від-до)</option>
               </select>
 
               <select
@@ -514,6 +532,19 @@
                 <option value="action">🏷️ За дією</option>
               </select>
             </div>
+
+            {useCustomRange && (
+              <div class="grid grid-cols-2 gap-2">
+                <div>
+                  <label class="block text-[10px] font-semibold text-slate-500 mb-1">Від дати</label>
+                  <input type="date" value={dateFrom} onChange={(e) => { setOffset(0); setDateFrom(e.target.value); }} class="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-slate-50" />
+                </div>
+                <div>
+                  <label class="block text-[10px] font-semibold text-slate-500 mb-1">До дати</label>
+                  <input type="date" value={dateTo} onChange={(e) => { setOffset(0); setDateTo(e.target.value); }} class="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-slate-50" />
+                </div>
+              </div>
+            )}
 
             <div class="relative">
               <input
@@ -945,6 +976,7 @@
       const [includeCascades, setIncludeCascades] = useState(false);
       const [farmId, setFarmId] = useState("0");
       const [minRisk, setMinRisk] = useState(0);
+      const [sort, setSort] = useState("risk_desc");
       const [reviewStatus, setReviewStatus] = useState("all");
       const [actorFilter, setActorFilter] = useState("");
       const [report, setReport] = useState(null);
@@ -964,6 +996,7 @@
           days: String(days),
           farm_id: farmId,
           min_risk: String(minRisk),
+          sort,
           actor: actorFilter,
           review_status: reviewStatus,
           include_cascades: String(includeCascades),
@@ -978,7 +1011,7 @@
 
       useEffect(() => {
         loadReport();
-      }, [days, useCustomRange, dateFrom, dateTo, includeCascades, farmId, minRisk, reviewStatus, actorFilter, initData]);
+      }, [days, useCustomRange, dateFrom, dateTo, includeCascades, farmId, minRisk, sort, reviewStatus, actorFilter, initData]);
 
       const submitReview = async (eventId, status) => {
         setReviewingId(eventId);
@@ -1010,6 +1043,7 @@
               date_from: useCustomRange ? dateFrom : null,
               date_to: useCustomRange ? dateTo : null,
               include_cascades: includeCascades,
+              sort,
             }),
           });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1068,7 +1102,7 @@
               </div>
             )}
 
-            <div class="grid grid-cols-2 lg:grid-cols-4 gap-2">
+            <div class="grid grid-cols-2 lg:grid-cols-5 gap-2">
               <select
                 value={useCustomRange ? "custom" : String(days)}
                 onChange={(e) => {
@@ -1097,6 +1131,15 @@
                 <option value={0}>Усі рівні ризику</option>
                 <option value={40}>🟠 Високий (40+)</option>
                 <option value={70}>🔴 Критичний (70+)</option>
+              </select>
+
+              <select value={sort} onChange={(e) => setSort(e.target.value)} class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50">
+                <option value="risk_desc">🔴 За ризиком (спадання)</option>
+                <option value="risk_asc">🟢 За ризиком (зростання)</option>
+                <option value="newest">⬇️ Спочатку нові</option>
+                <option value="oldest">⬆️ Спочатку старі</option>
+                <option value="table">📑 За таблицею</option>
+                <option value="actor">👤 За користувачем</option>
               </select>
 
               <select value={reviewStatus} onChange={(e) => setReviewStatus(e.target.value)} class="px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-slate-50">
@@ -1232,25 +1275,58 @@
                 </div>
 
                 {changedEntries.length > 0 && (
-                  <div class="overflow-x-auto border border-slate-200 rounded-xl">
-                    <table class="w-full text-xs text-left">
-                      <thead class="bg-slate-50 text-slate-500 text-[11px] uppercase">
-                        <tr>
-                          <th class="px-3 py-1.5 border-b">Поле</th>
-                          <th class="px-3 py-1.5 border-b">Було</th>
-                          <th class="px-3 py-1.5 border-b">Стало</th>
-                        </tr>
-                      </thead>
-                      <tbody class="divide-y divide-slate-100">
-                        {changedEntries.map(([col, ch]) => (
-                          <tr key={col}>
-                            <td class="px-3 py-1.5 font-mono font-semibold">{col}</td>
-                            <td class="px-3 py-1.5 text-rose-600 break-all">{String(ch.old ?? "null")}</td>
-                            <td class="px-3 py-1.5 text-emerald-700 break-all font-medium">{String(ch.new ?? "null")}</td>
+                  <div class="space-y-1.5">
+                    <div class="text-[11px] font-semibold text-slate-600">
+                      🔄 Змінені поля ({changedEntries.length}):
+                    </div>
+                    <div class="overflow-x-auto border border-slate-200 rounded-xl">
+                      <table class="w-full text-xs text-left">
+                        <thead class="bg-slate-50 text-slate-500 text-[11px] uppercase">
+                          <tr>
+                            <th class="px-3 py-1.5 border-b">Поле</th>
+                            <th class="px-3 py-1.5 border-b">Було</th>
+                            <th class="px-3 py-1.5 border-b">Стало</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100">
+                          {changedEntries.map(([col, ch]) => (
+                            <tr key={col}>
+                              <td class="px-3 py-1.5 font-mono font-semibold">{col}</td>
+                              <td class="px-3 py-1.5 text-rose-600 break-all">{String(ch.old ?? "null")}</td>
+                              <td class="px-3 py-1.5 text-emerald-700 break-all font-medium">{String(ch.new ?? "null")}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {changedEntries.length === 0 && ev.record_snapshot && (
+                  <div class="space-y-1.5">
+                    <div class="text-[11px] font-semibold text-rose-700">
+                      📄 Поля видаленого запису:
+                    </div>
+                    <div class="overflow-x-auto border border-rose-200/70 rounded-xl">
+                      <table class="w-full text-xs text-left">
+                        <thead class="bg-rose-50/70 text-rose-700 text-[11px] uppercase">
+                          <tr>
+                            <th class="px-3 py-1.5 border-b">Поле</th>
+                            <th class="px-3 py-1.5 border-b">Значення на момент видалення</th>
+                          </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100">
+                          {Object.entries(ev.record_snapshot)
+                            .filter(([_, v]) => v !== null && v !== undefined && v !== "")
+                            .map(([col, val]) => (
+                              <tr key={col}>
+                                <td class="px-3 py-1.5 font-mono font-semibold">{col}</td>
+                                <td class="px-3 py-1.5 text-slate-700 break-all">{String(val)}</td>
+                              </tr>
+                            ))}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 )}
 

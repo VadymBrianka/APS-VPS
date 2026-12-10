@@ -118,7 +118,15 @@ def get_audit_tables() -> list[str]:
         conn.close()
 
 
-def _build_audit_where(action: str = "ALL", farm_id=None, table_name: str = None, period: str = "7d", search: str = None):
+def _build_audit_where(
+    action: str = "ALL",
+    farm_id=None,
+    table_name: str = None,
+    period: str = "7d",
+    search: str = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+):
     clauses = []
     params = []
 
@@ -139,16 +147,32 @@ def _build_audit_where(action: str = "ALL", farm_id=None, table_name: str = None
         clauses.append("table_name = %s")
         params.append(table_name)
 
-    now = datetime.now(timezone.utc)
-    if period == "1d":
-        clauses.append("audit_changed_at >= %s")
-        params.append(now - timedelta(days=1))
-    elif period == "7d":
-        clauses.append("audit_changed_at >= %s")
-        params.append(now - timedelta(days=7))
-    elif period == "30d":
-        clauses.append("audit_changed_at >= %s")
-        params.append(now - timedelta(days=30))
+    if date_from or date_to:
+        if date_from:
+            try:
+                dt_from = datetime.fromisoformat(date_from.strip()).replace(tzinfo=timezone.utc)
+                clauses.append("audit_changed_at >= %s")
+                params.append(dt_from)
+            except Exception:
+                pass
+        if date_to:
+            try:
+                dt_to = datetime.fromisoformat(date_to.strip()).replace(hour=23, minute=59, second=59, tzinfo=timezone.utc)
+                clauses.append("audit_changed_at <= %s")
+                params.append(dt_to)
+            except Exception:
+                pass
+    else:
+        now = datetime.now(timezone.utc)
+        if period == "1d":
+            clauses.append("audit_changed_at >= %s")
+            params.append(now - timedelta(days=1))
+        elif period == "7d":
+            clauses.append("audit_changed_at >= %s")
+            params.append(now - timedelta(days=7))
+        elif period == "30d":
+            clauses.append("audit_changed_at >= %s")
+            params.append(now - timedelta(days=30))
 
     if search and search.strip():
         like = f"%{search.strip()}%"
@@ -168,6 +192,8 @@ def query_audit_events(
     search: str = None,
     limit: int = 20,
     offset: int = 0,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
 ) -> tuple[list[dict], int, dict]:
     conn = get_audit_db()
     if not conn:
@@ -184,7 +210,10 @@ def query_audit_events(
         "act": "audit_action ASC, audit_changed_at DESC",
     }
     order_sql = sort_map.get(sort, "audit_changed_at DESC, id DESC")
-    where_sql, params = _build_audit_where(action=action, farm_id=farm_id, table_name=table_name, period=period, search=search)
+    where_sql, params = _build_audit_where(
+        action=action, farm_id=farm_id, table_name=table_name, period=period,
+        search=search, date_from=date_from, date_to=date_to,
+    )
 
     try:
         with conn.cursor() as cur:
@@ -241,10 +270,13 @@ def export_audit_csv(
     sort: str = "newest",
     search: str = None,
     limit: int = 2000,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
 ) -> io.BytesIO:
     rows, _, _ = query_audit_events(
         action=action, farm_id=farm_id, table_name=table_name,
         period=period, sort=sort, search=search, limit=limit, offset=0,
+        date_from=date_from, date_to=date_to,
     )
     text_buf = io.StringIO()
     writer = csv.writer(text_buf)
@@ -277,6 +309,8 @@ def export_audit_xlsx(
     sort: str = "newest",
     search: str = None,
     limit: int = 2000,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
 ) -> io.BytesIO:
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
@@ -284,6 +318,7 @@ def export_audit_xlsx(
     rows, _, _ = query_audit_events(
         action=action, farm_id=farm_id, table_name=table_name,
         period=period, sort=sort, search=search, limit=limit, offset=0,
+        date_from=date_from, date_to=date_to,
     )
     wb = Workbook()
     ws = wb.active
@@ -528,6 +563,7 @@ def compute_antifraud_report(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     include_cascades: bool = False,
+    sort: str = "risk_desc",
 ) -> dict:
     conn = get_audit_db()
     if not conn:
@@ -864,7 +900,18 @@ def compute_antifraud_report(
                 "reviewed_at": rev_at.isoformat() if isinstance(rev_at, datetime) else rev_at,
             })
 
-        flagged_events.sort(key=lambda x: (x["risk_score"], x["audit_changed_at"] or ""), reverse=True)
+        if sort == "risk_asc":
+            flagged_events.sort(key=lambda x: (x["risk_score"], x["audit_changed_at"] or ""))
+        elif sort == "newest":
+            flagged_events.sort(key=lambda x: (x["audit_changed_at"] or "", x["risk_score"]), reverse=True)
+        elif sort == "oldest":
+            flagged_events.sort(key=lambda x: (x["audit_changed_at"] or "", x["risk_score"]))
+        elif sort == "table":
+            flagged_events.sort(key=lambda x: (x["table_name"], -x["risk_score"]))
+        elif sort == "actor":
+            flagged_events.sort(key=lambda x: (x["audit_changed_by"].lower(), -x["risk_score"]))
+        else:
+            flagged_events.sort(key=lambda x: (x["risk_score"], x["audit_changed_at"] or ""), reverse=True)
         actor_risks = sorted(
             actor_stats.values(),
             key=lambda a: (a["max_risk"], a["deletes_count"], a["total_risk"]),
@@ -911,13 +958,14 @@ def export_antifraud_xlsx(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     include_cascades: bool = False,
+    sort: str = "risk_desc",
 ) -> io.BytesIO:
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
 
     report = compute_antifraud_report(
         days=days, farm_id=farm_id, min_risk=min_risk,
-        date_from=date_from, date_to=date_to, include_cascades=include_cascades,
+        date_from=date_from, date_to=date_to, include_cascades=include_cascades, sort=sort,
     )
     wb = Workbook()
 
@@ -2163,6 +2211,8 @@ def api_audit_events(
     search: str = Query(""),
     limit: int = Query(25, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
 ):
     require_admin_from_request(request)
     items, total, summary = query_audit_events(
@@ -2174,6 +2224,8 @@ def api_audit_events(
         search=search,
         limit=limit,
         offset=offset,
+        date_from=date_from,
+        date_to=date_to,
     )
     return {"items": items, "total": total, "summary": summary}
 
@@ -2187,6 +2239,8 @@ def api_audit_export(
     period: str = Query("7d"),
     sort: str = Query("newest"),
     search: str = Query(""),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
 ):
     require_admin_from_request(request)
     csv_buf = export_audit_csv(
@@ -2196,6 +2250,8 @@ def api_audit_export(
         period=period,
         sort=sort,
         search=search,
+        date_from=date_from,
+        date_to=date_to,
     )
     filename = f"audit_report_{action.lower()}_{period}.csv"
     return StreamingResponse(
@@ -2311,6 +2367,8 @@ def api_audit_export_xlsx(
     period: str = Query("7d"),
     sort: str = Query("newest"),
     search: str = Query(""),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
 ):
     require_admin_from_request(request)
     xlsx_buf = export_audit_xlsx(
@@ -2320,6 +2378,8 @@ def api_audit_export_xlsx(
         period=period,
         sort=sort,
         search=search,
+        date_from=date_from,
+        date_to=date_to,
     )
     filename = f"audit_report_{action.lower()}_{period}.xlsx"
     return StreamingResponse(
@@ -2337,6 +2397,8 @@ class AuditSendFileBody(BaseModel):
     period: str = "7d"
     sort: str = "newest"
     search: str = ""
+    date_from: Optional[str] = None
+    date_to: Optional[str] = None
 
 
 class ReportSendCsvBody(BaseModel):
@@ -2359,6 +2421,8 @@ async def api_audit_send_file(request: Request, body: AuditSendFileBody):
             period=body.period,
             sort=body.sort,
             search=body.search,
+            date_from=body.date_from,
+            date_to=body.date_to,
         )
     else:
         buf = await asyncio.to_thread(
@@ -2369,6 +2433,8 @@ async def api_audit_send_file(request: Request, body: AuditSendFileBody):
             period=body.period,
             sort=body.sort,
             search=body.search,
+            date_from=body.date_from,
+            date_to=body.date_to,
         )
     filename = f"audit_report_{body.action.lower()}_{body.period}.{fmt}"
     await bot.send_document(
@@ -2422,6 +2488,7 @@ class AntifraudExportBody(BaseModel):
     date_from: Optional[str] = None
     date_to: Optional[str] = None
     include_cascades: bool = False
+    sort: str = "risk_desc"
 
 
 @app.get("/api/admin/audit/analytics")
@@ -2441,6 +2508,7 @@ def api_admin_antifraud(
     date_from: Optional[str] = Query(None),
     date_to: Optional[str] = Query(None),
     include_cascades: bool = Query(False),
+    sort: str = Query("risk_desc"),
 ):
     require_admin_from_request(request)
     return compute_antifraud_report(
@@ -2452,6 +2520,7 @@ def api_admin_antifraud(
         date_from=date_from,
         date_to=date_to,
         include_cascades=include_cascades,
+        sort=sort,
     )
 
 
@@ -2476,6 +2545,7 @@ async def api_admin_antifraud_send_xlsx(request: Request, body: AntifraudExportB
         date_from=body.date_from,
         date_to=body.date_to,
         include_cascades=body.include_cascades,
+        sort=body.sort,
     )
     filename = f"antifraud_report_{body.days}d_f{body.farm_id}.xlsx"
     await bot.send_document(
